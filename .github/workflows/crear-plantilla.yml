@@ -1,0 +1,19 @@
+name: Crear plantilla de WhatsApp (una sola vez)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  crear:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Crear plantilla alerta_vuelo
+        env:
+          WA_TOKEN: ${{ secrets.WA_TOKEN }}
+          WA_WABA_ID: ${{ secrets.WA_WABA_ID }}
+        run: python scripts/crear_plantilla.py

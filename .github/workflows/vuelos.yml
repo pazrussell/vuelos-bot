@@ -1,0 +1,44 @@
+name: Buscar vuelos baratos
+
+on:
+  schedule:
+    - cron: "23 * * * *"   # cada hora; cada alerta se revisa según la frecuencia elegida
+  workflow_dispatch:        # botón "Run workflow" para probar a mano
+
+concurrency:
+  group: vuelos-bot
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Instalar dependencias
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Buscar y avisar
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          WA_TOKEN: ${{ secrets.WA_TOKEN }}
+          WA_PHONE_NUMBER_ID: ${{ secrets.WA_PHONE_NUMBER_ID }}
+          DEBUG_DIR: debug
+        run: python -m bot.checker
+
+      - name: Subir capturas de depuración
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug
+          path: debug/
+          retention-days: 3
+          if-no-files-found: ignore

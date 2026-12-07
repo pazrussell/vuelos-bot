@@ -1,0 +1,23 @@
+# Blueprint de Render: crea el servidor que recibe los mensajes de WhatsApp.
+services:
+  - type: web
+    name: vuelos-bot
+    runtime: python
+    plan: free
+    region: oregon   # misma región que la base de datos de Neon
+    buildCommand: pip install -r requirements-web.txt
+    startCommand: gunicorn bot.web:app --bind 0.0.0.0:$PORT --workers 1 --timeout 60
+    healthCheckPath: /
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: DATABASE_URL
+        sync: false
+      - key: WA_TOKEN
+        sync: false
+      - key: WA_PHONE_NUMBER_ID
+        sync: false
+      - key: WA_VERIFY_TOKEN
+        sync: false
+      - key: WA_APP_SECRET
+        sync: false
