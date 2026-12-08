@@ -158,6 +158,11 @@ class DB:
         # 3 min de margen para que "cada 30 minutos" no se saltee por segundos
         return [a for a in rows if a["last_checked_at"] + a["frequency_minutes"] * 60 - 180 <= now]
 
+    def reset_checked(self, alert_id: int) -> None:
+        """La deja vencida para que se revise ya."""
+        with self.engine.begin() as c:
+            c.execute(update(alerts).where(alerts.c.id == alert_id).values(last_checked_at=0))
+
     def mark_checked(self, alert_id: int, now: int, cursor: int) -> None:
         with self.engine.begin() as c:
             c.execute(update(alerts).where(alerts.c.id == alert_id)

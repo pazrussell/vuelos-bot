@@ -8,9 +8,11 @@ Orden de preguntas:
     5. ¿Vuelo directo o con escalas?
     6. ¿Vuelos, paquetes o ambos?
     6b. ¿Ida y vuelta o solo ida?        (solo si incluye vuelos)
-    6c. ¿Cuántos días te quedás?         (solo si es ida y vuelta y las fechas no lo dicen)
+    6c. ¿Qué equipaje llevás?            (solo si incluye vuelos)
+    6d. ¿Cuántos días te quedás?         (solo si es ida y vuelta y las fechas no lo dicen)
     7. ¿Cuánto estás dispuesto a pagar en total?
     8. ¿Cada cuánto reviso?
+Al confirmar, la primera búsqueda arranca en el momento.
 """
 from __future__ import annotations
 
@@ -21,13 +23,15 @@ from .dates import parse_dates
 from .db import MAX_ALERTS, DB
 from .destinations import Place, display, lookup
 from .prices import find_prices, normalize
+from .search import LUGGAGE
 from .whatsapp import WhatsApp
 
 ORIGINS = [("BUE", "Buenos Aires"), ("COR", "Córdoba"), ("ROS", "Rosario"),
            ("MDZ", "Mendoza"), ("TUC", "Tucumán"), ("SLA", "Salta"), ("NQN", "Neuquén"),
            ("MDQ", "Mar del Plata"), ("BRC", "Bariloche")]
 PRODUCTS = {"flights": "Vuelos", "packages": "Paquetes", "both": "Vuelos y paquetes"}
-FREQUENCIES = [(30, "Cada 30 minutos", "Lo más seguido posible"),
+FREQUENCIES = [(15, "Cada 15 minutos", "Lo más seguido posible"),
+               (30, "Cada 30 minutos", "48 revisiones por día"),
                (60, "Cada 1 hora", "24 revisiones por día"),
                (180, "Cada 3 horas", "8 revisiones por día"),
                (360, "Cada 6 horas", "4 revisiones por día"),
@@ -103,6 +107,10 @@ def people_label(a: dict) -> str:
     return s
 
 
+def luggage_label(a: dict) -> str:
+    return LUGGAGE.get(a.get("luggage") or "personal", "")
+
+
 def trip_label(a: dict) -> str:
     if a["product"] == "packages":
         return f"Paquete (vuelo + hotel), {a['stay_days']} días" if a.get("stay_days") else "Paquete (vuelo + hotel)"
@@ -113,8 +121,10 @@ def trip_label(a: dict) -> str:
 
 
 class Bot:
-    def __init__(self, db: DB, wa: WhatsApp):
+    def __init__(self, db: DB, wa: WhatsApp, search_now=None):
+        """search_now(): lanza la búsqueda ya mismo. Devuelve True si arrancó."""
         self.db, self.wa = db, wa
+        self.search_now = search_now or (lambda: False)
 
     # ---------- entrada ----------
     def handle(self, wa_id: str, name: str | None, text: str = "", reply_id: str | None = None) -> None:
@@ -274,6 +284,23 @@ class Bot:
         if not trip:
             return self.wa.text(wa_id, "Elegí una opción con los botones. 👆")
         draft["trip"] = trip
+        self.db.set_state(wa_id, "ask_luggage", draft)
+        self.wa.list(wa_id, "¿Qué equipaje vas a llevar? 🧳\n\nSi elegís carry on o valija, busco precios que ya los incluyan "
+                            "cuando el sitio lo permite.", "Elegir equipaje",
+                     [("lug:personal", "🎒 Solo mochila", "Artículo personal debajo del asiento"),
+                      ("lug:carry", "🧳 Carry on", "Valija chica de mano, en cabina"),
+                      ("lug:checked", "🛄 Valija despachada", "Valija grande en bodega (23 kg)"),
+                      ("lug:both", "🧳🛄 Carry on y valija", "Las dos")])
+
+    def on_ask_luggage(self, wa_id, draft, text, reply_id):
+        lug = (reply_id or "").removeprefix("lug:")
+        if lug not in LUGGAGE:
+            w = normalize(text)
+            lug = "both" if ("carry" in w and "valija" in w) else "checked" if "valija" in w or "despach" in w \
+                else "carry" if "carry" in w or "mano" in w else "personal" if "mochila" in w or "nada" in w else ""
+        if not lug:
+            return self.wa.text(wa_id, "Elegí una opción de la lista. 👆")
+        draft["luggage"] = lug
         self._after_trip(wa_id, draft)
 
     def _after_trip(self, wa_id, draft):
@@ -333,11 +360,20 @@ class Bot:
             return self.wa.buttons(wa_id, "¿Confirmo la alerta?", [("confirm", "✅ Confirmar"), ("cancel", "❌ Cancelar")])
         freq = draft.pop("frequency_minutes")
         self.db.add_alert(wa_id, draft, freq)
+        started = self._search_now()
+        first = ("🔎 Ya empecé a buscar: en unos 5 minutos te mando las primeras opciones."
+                 if started else "🔎 La primera búsqueda arranca en unos minutos.")
         self.wa.text(wa_id, (
-            "¡Listo! 🎉 Tu alerta quedó activa.\n\n"
-            f"Voy a revisar {next(t for m, t, _ in FREQUENCIES if m == freq).lower()} y te escribo cada vez: "
-            "con 🎉 si encuentro algo dentro de tu presupuesto, o con un resumen de lo más barato que vi."))
+            "¡Listo! 🎉 Tu alerta quedó activa.\n\n" + first + "\n\n"
+            f"Después reviso {next(t for m, t, _ in FREQUENCIES if m == freq).lower()} y te escribo cada vez, "
+            "siempre con al menos 3 opciones: 🎉 si algo entra en tu presupuesto, o 🔎 lo más barato que vi."))
         self.menu(wa_id)
+
+    def _search_now(self) -> bool:
+        try:
+            return bool(self.search_now())
+        except Exception:
+            return False
 
     @staticmethod
     def summary(a: dict) -> str:
@@ -347,7 +383,8 @@ class Bot:
                  f"📍 {a['origin_name']} → *{a['destination_name']}*",
                  f"👥 {people_label(a)}",
                  f"✈️ {'Solo vuelo directo' if a['direct_only'] else 'Con o sin escalas'}",
-                 f"🧳 {PRODUCTS[a['product']]} · {trip_label(a)}",
+                 f"🧳 {PRODUCTS[a['product']]} · {trip_label(a)}"
+                 + (f" · {luggage_label(a)}" if a["product"] != "packages" else ""),
                  f"💸 Hasta {money(a['max_total'], a['currency'])} en total"]
         if freq_txt:
             lines.append(f"⏰ {freq_txt}")
@@ -374,11 +411,17 @@ class Bot:
                 return self.show_alerts(wa_id)
             self.db.set_state(wa_id, "manage", {"alert_id": alert["id"]})
             toggle = ("pause", "⏸️ Pausar") if alert["active"] else ("resume", "▶️ Reanudar")
-            return self.wa.buttons(wa_id, self.summary(alert), [toggle, ("delete", "🗑️ Borrar"), ("menu", "↩️ Menú")])
+            options = [("now", "🔎 Buscar ahora"), toggle, ("delete", "🗑️ Borrar")] if alert["active"] \
+                else [toggle, ("delete", "🗑️ Borrar"), ("menu", "↩️ Menú")]
+            return self.wa.buttons(wa_id, self.summary(alert), options)
         alert = self.db.get_alert(wa_id, draft.get("alert_id", -1))
         if not alert:
             return self.show_alerts(wa_id)
-        if reply_id in {"pause", "resume"}:
+        if reply_id == "now":
+            self.db.reset_checked(alert["id"])
+            self.wa.text(wa_id, "🔎 Buscando… en unos 5 minutos te mando las opciones." if self._search_now()
+                         else "🔎 La marqué para revisar en la próxima vuelta, en unos minutos.")
+        elif reply_id in {"pause", "resume"}:
             self.db.set_active(alert["id"], reply_id == "resume")
             self.wa.text(wa_id, "Alerta reanudada ▶️" if reply_id == "resume" else "Alerta pausada ⏸️")
         elif reply_id == "delete":

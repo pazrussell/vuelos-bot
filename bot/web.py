@@ -28,7 +28,9 @@ def create_app(db: DB | None = None, wa: WhatsApp | None = None) -> Flask:
 
     def bot() -> Bot:  # se crea en el primer uso, para que arranque rápido
         if "bot" not in state:
-            state["bot"] = Bot(db or DB(), wa or WhatsApp())
+            the_db = db or DB()
+            state["bot"] = Bot(the_db, wa or WhatsApp(),
+                               search_now=lambda: dispatch_if_due(the_db, force=True).get("dispatched"))
         return state["bot"]
 
     allowed = {n.strip().lstrip("+") for n in os.getenv("ALLOWED_NUMBERS", "").split(",") if n.strip()}
@@ -79,13 +81,15 @@ def create_app(db: DB | None = None, wa: WhatsApp | None = None) -> Flask:
 DISPATCH_GAP = 9 * 60  # no lanzar dos búsquedas seguidas mientras una sigue corriendo
 
 
-def dispatch_if_due(db: DB, now: int | None = None, post=requests.post) -> dict:
+def dispatch_if_due(db: DB, now: int | None = None, post=requests.post, force: bool = False) -> dict:
+    """force=True: búsqueda pedida por la persona (alerta nueva o "Buscar ahora"). No espera el
+    intervalo entre búsquedas; si ya hay una corriendo, GitHub la deja en cola para justo después."""
     now = now or int(time.time())
     due = db.due_alerts(now + 120)  # 2 min de anticipación: GitHub tarda en arrancar
     last = int(db.get_meta("last_dispatch") or 0)
     if not due:
         return {"due": 0, "dispatched": False}
-    if now - last < DISPATCH_GAP:
+    if not force and now - last < DISPATCH_GAP:
         return {"due": len(due), "dispatched": False, "reason": "busqueda en curso"}
     repo = os.getenv("GH_REPO", "")
     token = os.getenv("GH_DISPATCH_TOKEN", "")

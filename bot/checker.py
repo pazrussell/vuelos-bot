@@ -23,7 +23,7 @@ from .conversation import FREQUENCIES, money, people_label, trip_label
 from .dates import departure_samples
 from .db import DB
 from .fetch import Fetcher
-from .search import ENGINES, Query, Quote
+from .search import ENGINES, LUGGAGE, Query, Quote
 from .whatsapp import WhatsApp, WhatsAppError
 
 log = logging.getLogger("vuelos-bot.checker")
@@ -77,7 +77,7 @@ def build_queries(a: dict, today: date) -> tuple[list[Query], int]:
     start = max(date.fromisoformat(a["date_start"]), today + timedelta(days=1))
     end = date.fromisoformat(a["date_end"])
     common = dict(origin=a["origin"], destination=a["destination"], adults=a["adults"],
-                  children=a["children"], direct_only=a["direct_only"])
+                  children=a["children"], direct_only=a["direct_only"], luggage=a.get("luggage") or "personal")
     roundtrip = a["trip"] == "roundtrip"
     if roundtrip and a["exact_days"] and not a.get("stay_days"):
         return [Query(depart=start, ret=end, **common)], 0  # ida y vuelta con días exactos
@@ -99,19 +99,33 @@ def engines_for(a: dict) -> list[str]:
 
 # ---------- mensajes ----------
 
-def quote_line(q: Quote, target: str) -> str:
+MIN_OPTIONS = 3   # cada mensaje trae al menos 3 opciones (si los sitios las devolvieron)
+MAX_OPTIONS = 8
+
+
+def quote_line(q: Quote, target: str, luggage: str = "personal") -> str:
     conv = convert(q.total, q.currency, target)
     main = money(conv, target) if conv is not None else money(q.total, q.currency)
     extra = f" ({money(q.total, q.currency)})" if conv is not None and q.currency != target else ""
     approx = "≈ " if q.estimated or extra else ""
     dates = f"salida {q.depart:%d/%m}" + (f", vuelta {q.ret:%d/%m}" if q.ret else "") if q.depart else ""
     stops = " · directo" if q.direct else " · con escalas" if q.direct is False else ""
-    return f"• {approx}{main} total{extra} — {q.source}{stops}\n  {dates}\n  {q.url}"
+    bags = ""
+    if luggage != "personal":
+        bags = " · con equipaje incluido" if q.bags_included else " · sin equipaje"
+    note = f"\n  {q.note}" if q.note else ""
+    return f"{approx}{main} total{extra} — {q.source}{stops}{bags}{note}\n  {dates}\n  {q.url}"
+
+
+def post_line(p, conv: int | None, target: str) -> str:
+    price = f"≈ {money(conv, target)} total · " if conv else ""
+    return f"{price}{p.source}{' · paquete' if p.package else ''}\n  {p.title}\n  {p.url}"
 
 
 def header(a: dict) -> str:
+    lug = f" · {LUGGAGE.get(a.get('luggage') or 'personal')}" if a["product"] != "packages" else ""
     return (f"📍 {a['origin_name']} → *{a['destination_name']}*\n"
-            f"📅 {a['date_label']} · 👥 {people_label(a)} · {trip_label(a)}\n"
+            f"📅 {a['date_label']} · 👥 {people_label(a)} · {trip_label(a)}{lug}\n"
             f"💸 Tu presupuesto: {money(a['max_total'], a['currency'])} en total")
 
 
@@ -119,24 +133,29 @@ def next_check_text(a: dict) -> str:
     return next((t for m, t, _ in FREQUENCIES if m == a["frequency_minutes"]), "").lower()
 
 
+def numbered(lines: list[str], start: int = 1) -> list[str]:
+    return [f"{i}. {line}" for i, line in enumerate(lines, start)]
+
+
 def check_alert(a: dict, fetcher: Fetcher, db: DB | None, today: date) -> dict:
-    """Busca para una alerta. Devuelve {'deal': bool, 'text': str, 'best': ..., 'cursor': int, 'post_keys': [...]}"""
+    """Busca para una alerta y arma el mensaje. Devuelve
+    {'deal', 'text', 'best', 'posts', 'cursor', 'post_keys', 'count'}."""
     cur = a["currency"]
+    luggage = a.get("luggage") or "personal"
     queries, cursor = build_queries(a, today)
     quotes: list[Quote] = []
     for q in queries:
         for name in engines_for(a):
             try:
-                res = ENGINES[name](q, fetcher)
+                res = ENGINES[name](q, fetcher) or []
                 log.info("[#%s] %s %s→%s %s: %s", a["id"], name, q.origin, q.destination, q.depart,
-                         f"{res.total} {res.currency}" if res else "sin precio")
-                if res:
-                    quotes.append(res)
+                         ", ".join(f"{r.total} {r.currency}" for r in res) or "sin precio")
+                quotes += res
             except Exception as e:
                 log.warning("[#%s] %s falló: %s", a["id"], name, e)
 
-    # Publicaciones de ofertas (blogs)
-    new_posts = []
+    # Publicaciones de ofertas (blogs): todas las que coinciden; las nuevas dentro del presupuesto son "oferta"
+    matching_posts = []
     for feed_name, fn in feeds.FEEDS.items():
         try:
             items = fn(fetcher)
@@ -148,46 +167,60 @@ def check_alert(a: dict, fetcher: Fetcher, db: DB | None, today: date) -> dict:
                 continue
             if a["product"] == "flights" and p.package or a["product"] == "packages" and not p.package:
                 continue
-            pax = a["adults"] + a["children"]
-            total = p.price * pax if p.price else None
-            conv = convert(total, p.currency, cur)
             if db and db.was_sent(a["id"], p.url):
-                continue
-            if conv is None or conv <= a["max_total"]:
-                new_posts.append((p, conv))
+                continue  # ya se la mandé antes: no la repito
+            total = p.price * (a["adults"] + a["children"]) if p.price else None
+            matching_posts.append((p, convert(total, p.currency, cur)))
+    new_posts = [(p, c) for p, c in matching_posts if c is None or c <= a["max_total"]]
 
-    priced = [(convert(q.total, q.currency, cur), q) for q in quotes]
-    priced = sorted([x for x in priced if x[0] is not None], key=lambda x: x[0])
-    under = [q for v, q in priced if v <= a["max_total"]]
+    # Todas las opciones juntas, de la más barata a la más cara
+    options = []  # (precio en la moneda de la alerta, entra en presupuesto, texto)
+    for q in quotes:
+        conv = convert(q.total, q.currency, cur)
+        if conv is not None:
+            options.append((conv, conv <= a["max_total"], quote_line(q, cur, luggage), q))
+    for p, conv in matching_posts:
+        ok = conv is None or conv <= a["max_total"]
+        options.append((conv if conv is not None else 10**12, ok, post_line(p, conv, cur), p))
+    options.sort(key=lambda o: o[0])
+    under = [o for o in options if o[1]]
+    over = [o for o in options if not o[1]]
+    under_quotes = [o[3] for o in under if isinstance(o[3], Quote)]
+    is_deal = bool(under_quotes or new_posts)
 
-    if under or new_posts:
-        lines = ["🎉 *¡Encontré algo dentro de tu presupuesto!*", "", header(a), ""]
-        lines += [quote_line(q, cur) for q in under[:4]]
-        for p, conv in new_posts[:4]:
-            price = f"≈ {money(conv, cur)} total · " if conv else ""
-            lines.append(f"• {price}{p.source}{' · paquete' if p.package else ''}\n  {p.title}\n  {p.url}")
-        lines += ["", "Confirmá precio, fechas y equipaje en el sitio antes de comprar."]
-        best = under[0] if under else None
-        return {"deal": True, "text": "\n".join(lines), "best": best, "posts": new_posts,
-                "cursor": cursor, "post_keys": [p.url for p, _ in new_posts]}
-
-    lines = [f"🔎 *Revisé tu alerta a {a['destination_name']}*", "", header(a), ""]
-    if priced:
-        v, best = priced[0]
-        lines.append("Todavía nada dentro de tu presupuesto. Lo más barato que vi:")
-        lines += [quote_line(q, cur) for _, q in priced[:3]]
-    elif a["product"] == "packages":
-        lines.append("No encontré paquetes publicados a ese destino por ahora.")
-        best = None
+    lines = []
+    if is_deal:
+        lines += ["🎉 *¡Encontré opciones dentro de tu presupuesto!*", "", header(a), ""]
+        lines += numbered([o[2] for o in under[:MAX_OPTIONS]])
+        if len(under) < MIN_OPTIONS and over:
+            fill = over[:MIN_OPTIONS - len(under)]
+            lines += ["", "Otras opciones, un poco arriba de tu presupuesto:"]
+            lines += numbered([o[2] for o in fill], len(under[:MAX_OPTIONS]) + 1)
     else:
-        lines.append("Esta vez los buscadores no me devolvieron precios para esas fechas.")
-        best = None
+        lines += [f"🔎 *Revisé tu alerta a {a['destination_name']}*", "", header(a), ""]
+        if options:
+            lines.append("Todavía nada dentro de tu presupuesto. Las opciones más baratas que vi:")
+            lines += numbered([o[2] for o in options[:max(MIN_OPTIONS, 5)]])
+        elif a["product"] == "packages":
+            lines.append("No encontré paquetes publicados a ese destino por ahora.")
+        else:
+            lines.append("Esta vez los buscadores no me devolvieron precios para esas fechas.")
+    shown = min(len(options), MAX_OPTIONS if is_deal else max(MIN_OPTIONS, 5))
+    if 0 < len(options) < MIN_OPTIONS:
+        lines.append(f"\n(Esta vez los sitios solo me dieron {len(options)} opción{'es' if len(options) > 1 else ''}.)")
+    if luggage != "personal" and any(isinstance(o[3], Quote) and not o[3].bags_included for o in options[:shown]):
+        lines.append("\n🧳 Las opciones marcadas *sin equipaje* muestran la tarifa básica: el carry on o la valija pueden sumar.")
     if queries:
-        checked = ", ".join(f"{q.depart:%d/%m}" for q in queries)
-        lines.append(f"\nFechas de salida revisadas: {checked}.")
+        lines.append("\nFechas de salida revisadas: " + ", ".join(f"{q.depart:%d/%m}" for q in queries) + ".")
+    if is_deal:
+        lines.append("Confirmá precio, fechas y equipaje en el sitio antes de comprar.")
     lines.append(f"Sigo buscando y te vuelvo a escribir {next_check_text(a)}.")
-    return {"deal": False, "text": "\n".join(lines), "best": priced[0] if priced else None,
-            "cursor": cursor, "post_keys": []}
+
+    best_quote = min(under_quotes, key=lambda q: convert(q.total, q.currency, cur)) if under_quotes else None
+    priced = [(o[0], o[3]) for o in options if isinstance(o[3], Quote)]
+    return {"deal": is_deal, "text": "\n".join(lines), "cursor": cursor, "count": len(options),
+            "best": best_quote if is_deal else (priced[0] if priced else None),
+            "posts": new_posts, "post_keys": [p.url for p, _ in new_posts]}
 
 
 def notify(db: DB, wa: WhatsApp, a: dict, result: dict, now: int) -> None:

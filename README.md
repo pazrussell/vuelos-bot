@@ -7,11 +7,13 @@ Un chatbot de WhatsApp, como el de un banco o una prepaga. Le escribís "hola" d
 3. ¿Hacia dónde viajás?
 4. ¿Cuántas personas? — adultos y niños
 5. ¿Vuelo directo o con escalas?
-6. ¿Vuelos, paquetes o ambos? — y si es ida y vuelta o solo ida (y cuántos días te quedás, si hace falta)
+6. ¿Vuelos, paquetes o ambos? — y si es ida y vuelta o solo ida, qué equipaje llevás (mochila, carry on, valija) y cuántos días te quedás, si hace falta
 7. ¿Cuánto estás dispuesto a pagar **en total**?
-8. ¿Cada cuánto reviso? — 30 minutos, 1, 3, 6 o 12 horas
+8. ¿Cada cuánto reviso? — 15 o 30 minutos, 1, 3, 6 o 12 horas
 
-**En cada revisión te escribe**: 🎉 si algo entra en tu presupuesto, o 🔎 un resumen con lo más barato que encontró.
+**Al confirmar la alerta busca en el momento**, y después en cada revisión te escribe **siempre con al menos 3 opciones**: 🎉 si algo entra en tu presupuesto (si hay menos de 3, completa con las más baratas que se pasan un poco), o 🔎 las más baratas que encontró. Desde *Mis alertas* también podés tocar **🔎 Buscar ahora**.
+
+Equipaje: en Kayak el precio ya suma el carry on o la valija. Google Flights y Aerolíneas muestran la tarifa básica, y el mensaje lo marca como *sin equipaje*.
 
 ## Dónde busca
 
@@ -31,7 +33,7 @@ Despegar, Turismocity, Almundo/Avantrip, Flybondi, JetSMART y Skyscanner **bloqu
 |---|---|---|---|
 | Número del bot | El número al que le escribís | Meta (API oficial de WhatsApp, número de prueba) | Gratis |
 | Servidor de chat (`bot/web.py`) | Recibe tus mensajes y contesta | Render | Gratis |
-| Reloj | Visita `/cron` cada 5 min: mantiene despierto el servidor y lanza las búsquedas | cron-job.org | Gratis |
+| Reloj | Visita `/cron` cada 5 min: mantiene despierto el servidor y lanza las búsquedas (y al instante cuando creás una alerta o tocás *Buscar ahora*) | cron-job.org | Gratis |
 | Base de datos | Guarda tus alertas | Neon (Postgres) | Gratis |
 | Buscador (`bot/checker.py`) | Revisa los sitios y te escribe | GitHub Actions | Gratis |
 
