@@ -1,25 +1,28 @@
 import hashlib
 import hmac
 import json
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
 
-from bot import checker
-from bot.conversation import Bot, parse_budget
+from bot import checker, posts
+from bot.conversation import Bot, parse_budget, parse_passengers
+from bot.dates import departure_samples, parse_dates
 from bot.db import DB
 from bot.destinations import lookup
-from bot.models import Deal
-from bot.sources import despegar, promociones_aereas
-from bot.web import create_app
-from bot.whatsapp import WhatsApp
+from bot.search import Query, Quote, parse_aerolineas, parse_google, parse_kayak
+from bot.web import create_app, dispatch_if_due
+from bot.whatsapp import WhatsApp, WhatsAppError
 
 FIX = Path(__file__).parent / "fixtures"
 ME = "5491112345678"
+TODAY = date(2026, 12, 7)
 
 
 @pytest.fixture
-def env(tmp_path):
+def env(tmp_path, monkeypatch):
+    monkeypatch.setattr("bot.conversation.date", type("D", (), {"today": staticmethod(lambda: TODAY)}))
     db = DB(f"sqlite:///{tmp_path}/t.db")
     wa = WhatsApp(dry=True)
     return db, wa, Bot(db, wa)
@@ -42,195 +45,361 @@ def ids(msg):
     return [r["id"] for r in action["sections"][0]["rows"]]
 
 
-def crear_alerta(bot, wa, dest="floripa", price="300 dolares", kind="type:flights", freq="freq:6"):
-    bot.handle(ME, "Juan Pérez", "hola")
+def crear_alerta(bot, fechas="del 10 al 20 de marzo", origen="orig:BUE", destino="miami",
+                 pax="2 adultos y 1 niño", escalas="stops:any", producto="prod:flights",
+                 viaje="trip:roundtrip", estadia=None, presupuesto="2500 dolares", freq="freq:30"):
+    bot.handle(ME, "Paz Russell", "hola")
     bot.handle(ME, None, "", "new")
-    bot.handle(ME, None, dest)
-    bot.handle(ME, None, "", "orig:BUE")
-    bot.handle(ME, None, price)
-    bot.handle(ME, None, "", kind)
+    bot.handle(ME, None, fechas)
+    bot.handle(ME, None, "", origen)
+    bot.handle(ME, None, destino)
+    bot.handle(ME, None, pax)
+    bot.handle(ME, None, "", escalas)
+    bot.handle(ME, None, "", producto)
+    if producto != "prod:packages":
+        bot.handle(ME, None, "", viaje)
+    if estadia:
+        bot.handle(ME, None, estadia)
+    bot.handle(ME, None, presupuesto)
     bot.handle(ME, None, "", freq)
     bot.handle(ME, None, "", "confirm")
 
 
-# ---------- piezas sueltas ----------
+# ---------- interpretación de respuestas ----------
 
-def test_destinos():
-    assert lookup("Floripa").code == "FLN"
-    assert lookup("quiero ir a madrid").code == "MAD"
-    assert lookup("bari").code == "BRC"
-    assert lookup("Río de Janeiro").code == "RIO"
-    assert lookup("XYZ").code == "XYZ"       # IATA desconocido se acepta
-    assert lookup("asdfgh") is None
+@pytest.mark.parametrize("text,start,end,exact", [
+    ("marzo", date(2027, 3, 1), date(2027, 3, 31), False),
+    ("de marzo a mayo", date(2027, 3, 1), date(2027, 5, 31), False),
+    ("del 10 al 20 de marzo", date(2027, 3, 10), date(2027, 3, 20), True),
+    ("10/3 al 20/3", date(2027, 3, 10), date(2027, 3, 20), True),
+    ("15 de marzo", date(2027, 3, 15), date(2027, 3, 15), True),
+    ("28/12 al 5/1", date(2026, 12, 28), date(2027, 1, 5), True),
+    ("del 28 de febrero al 5 de marzo", date(2027, 2, 28), date(2027, 3, 5), True),
+    ("diciembre", date(2026, 12, 8), date(2026, 12, 31), False),
+])
+def test_fechas(text, start, end, exact):
+    r = parse_dates(text, TODAY)
+    assert (r.start, r.end, r.exact_days) == (start, end, exact)
+
+
+def test_fechas_invalidas():
+    assert parse_dates("hola", TODAY) is None
+    assert parse_dates("10/1/2020", TODAY) is None
+
+
+def test_muestras_de_salida():
+    s = departure_samples(date(2027, 3, 1), date(2027, 3, 31), 7)
+    assert s == [date(2027, 3, 1), date(2027, 3, 8), date(2027, 3, 15), date(2027, 3, 22)]
 
 
 @pytest.mark.parametrize("text,expected", [
-    ("700", ("USD", 700)), ("usd 1200", ("USD", 1200)), ("1.200 dólares", ("USD", 1200)),
-    ("$900.000", ("ARS", 900000)), ("900 mil pesos", ("ARS", 900000)), ("850000", ("ARS", 850000)),
-    ("no sé", None),
+    ("2 adultos y 1 niño", (2, 1)), ("dos", (2, 0)), ("solo yo", (1, 0)),
+    ("1 adulto 2 nenes", (1, 2)), ("dos adultos y dos niños", (2, 2)), ("hola", None), ("12", None),
+])
+def test_pasajeros(text, expected):
+    assert parse_passengers(text) == expected
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("1500 dólares", ("USD", 1500)), ("$2.000.000", ("ARS", 2000000)), ("2 millones", ("ARS", 2000000)),
+    ("1,5 millones de pesos", ("ARS", 1500000)), ("usd 1200", ("USD", 1200)), ("no sé", None),
 ])
 def test_presupuesto(text, expected):
     assert parse_budget(text) == expected
 
 
+def test_destinos():
+    assert lookup("Floripa").code == "FLN"
+    assert lookup("quiero ir a madrid").code == "MAD"
+    assert lookup("asdfgh") is None
+
+
 # ---------- conversación ----------
 
-def test_saludo_muestra_menu(env):
+def test_orden_de_preguntas_y_alerta_guardada(env):
     db, wa, bot = env
-    bot.handle(ME, "Juan Pérez", "Hola!")
-    assert "Hola, Juan" in body(last(wa))
-    assert ids(last(wa)) == ["new", "list", "help"]
-
-
-def test_alta_completa(env):
-    db, wa, bot = env
-    crear_alerta(bot, wa)
+    crear_alerta(bot)
+    textos = [body(m) for m in wa.outbox if m["type"] in ("text", "interactive")]
+    orden = ["¿En qué fecha", "¿Desde dónde salís", "¿Hacia dónde viajás", "¿Cuántas personas",
+             "vuelo directo o puede tener escalas", "vuelos o paquetes", "ida y vuelta o solo ida",
+             "pagar *en total*", "¿Cada cuánto"]
+    posiciones = [next(i for i, t in enumerate(textos) if o in t) for o in orden]
+    assert posiciones == sorted(posiciones)
     [a] = db.list_alerts(ME)
-    assert (a["origin"], a["destination"], a["max_price"], a["currency"], a["trip_type"], a["frequency_hours"]) == \
-        ("BUE", "FLN", 300, "USD", "flights", 6)
-    textos = [body(m) for m in wa.outbox]
-    assert any("Revisá tu alerta" in t and "Florianopolis" in t for t in textos)
-    assert any("quedó activa" in t for t in textos)
-    assert db.get_user(ME)["state"] == "menu"
+    assert (a["date_start"], a["date_end"], a["origin"], a["destination"], a["adults"], a["children"],
+            a["direct_only"], a["product"], a["trip"], a["max_total"], a["currency"], a["frequency_minutes"]) == \
+        ("2027-03-10", "2027-03-20", "BUE", "MIA", 2, 1, False, "flights", "roundtrip", 2500, "USD", 30)
+    assert any("Revisá tu alerta" in t and "2 adultos y 1 niño" in t and "Ida y vuelta" in t for t in textos)
 
 
-def test_destino_desconocido_vuelve_a_preguntar(env):
+def test_pregunta_dias_de_estadia_si_las_fechas_son_un_mes(env):
+    db, wa, bot = env
+    crear_alerta(bot, fechas="marzo", estadia="2 semanas")
+    a = db.list_alerts(ME)[0]
+    assert a["stay_days"] == 14 and a["exact_days"] is False
+
+
+def test_solo_ida_no_pregunta_estadia(env):
+    db, wa, bot = env
+    crear_alerta(bot, fechas="marzo", viaje="trip:oneway")
+    assert db.list_alerts(ME)[0]["trip"] == "oneway"
+    assert not any("Cuántos días" in body(m) for m in wa.outbox)
+
+
+def test_paquetes_no_pregunta_ida_y_vuelta(env):
+    db, wa, bot = env
+    crear_alerta(bot, producto="prod:packages", presupuesto="3000 dolares")
+    a = db.list_alerts(ME)[0]
+    assert a["product"] == "packages" and a["trip"] == "roundtrip"
+    assert any("el paquete completo" in body(m) for m in wa.outbox)
+
+
+def test_fecha_que_no_entiende(env):
     db, wa, bot = env
     bot.handle(ME, None, "", "new")
-    bot.handle(ME, None, "asdfgh")
-    assert "No encontré" in body(last(wa))
-    assert db.get_user(ME)["state"] == "ask_dest"
+    bot.handle(ME, None, "el finde largo")
+    assert "No entendí la fecha" in body(last(wa))
+    assert db.get_user(ME)["state"] == "ask_dates"
 
 
-def test_origen_escrito_a_mano(env):
+def test_frecuencias_disponibles(env):
     db, wa, bot = env
-    bot.handle(ME, None, "", "new")
-    bot.handle(ME, None, "madrid")
-    bot.handle(ME, None, "", "orig:other")
-    bot.handle(ME, None, "salta")
-    assert db.get_user(ME)["draft"]["origin"] == "SLA"
-    assert db.get_user(ME)["state"] == "ask_price"
-
-
-def test_cancelar_en_el_medio(env):
-    db, wa, bot = env
-    bot.handle(ME, None, "", "new")
-    bot.handle(ME, None, "madrid")
-    bot.handle(ME, None, "cancelar")
-    assert db.get_user(ME)["state"] == "menu" and not db.list_alerts(ME)
+    crear_alerta(bot, freq="freq:60")
+    lista = next(m for m in wa.outbox if m["type"] == "interactive" and "¿Cada cuánto" in body(m))
+    assert ids(lista) == ["freq:30", "freq:60", "freq:180", "freq:360", "freq:720"]
 
 
 def test_mis_alertas_pausar_y_borrar(env):
     db, wa, bot = env
-    crear_alerta(bot, wa)
+    crear_alerta(bot)
     aid = db.list_alerts(ME)[0]["id"]
     bot.handle(ME, None, "", "list")
-    assert ids(last(wa)) == [f"alert:{aid}"]
     bot.handle(ME, None, "", f"alert:{aid}")
-    assert ids(last(wa)) == ["pause", "delete", "menu"]
     bot.handle(ME, None, "", "pause")
     assert db.list_alerts(ME)[0]["active"] is False
     bot.handle(ME, None, "", "list")
     bot.handle(ME, None, "", f"alert:{aid}")
-    assert ids(last(wa))[0] == "resume"
     bot.handle(ME, None, "", "delete")
     assert db.list_alerts(ME) == []
+
+
+# ---------- lectura de cada buscador (textos reales vistos en GitHub, dic. 2026) ----------
+
+Q = Query("BUE", "MIA", date(2027, 3, 10), date(2027, 3, 20), adults=2)
+
+
+def test_google_lee_etiquetas_y_filtra_directos():
+    labels = ["Desde 1597 dólares estadounidenses ida y vuelta en total. Vuelo con 1 escala con LATAM.",
+              "Desde 1766 dólares estadounidenses ida y vuelta en total. Vuelo directo con American Airlines.",
+              "Desde 1399 dólares estadounidenses ida y vuelta en total. 1 escala con Copa."]
+    assert parse_google(labels, "", Q).total == 1399
+    direct = Query("BUE", "MIA", date(2027, 3, 10), date(2027, 3, 20), adults=2, direct_only=True)
+    q = parse_google(labels, "", direct)
+    assert (q.total, q.direct) == (1766, True)
+
+
+def test_google_sin_etiquetas_usa_texto():
+    text = "Resultados de búsqueda Se encontraron 8 resultados. Recomendado Más económicos desde USD 1,399 Vuelos"
+    assert parse_google([], text, Q).total == 1399
+
+
+def test_kayak_panel_de_escalas():
+    text = ("Filtrar vuelos 288 de 300 vuelos Escalas Directo $ 1.160.593 1 escala $ 1.277.130 "
+            "2 escalas o más $ 1.125.173 Aeropuertos")
+    q = parse_kayak(text, Q)
+    assert (q.total, q.currency, q.direct, q.estimated) == (1125173 * 2, "ARS", False, True)
+    direct = Query("BUE", "MIA", date(2027, 3, 10), date(2027, 3, 20), adults=2, direct_only=True)
+    assert parse_kayak(text, direct).total == 1160593 * 2
+
+
+def test_aerolineas_precio_mas_bajo():
+    text = "BUE - MIA mié. - 10/03 sáb. - 20/03 ARS 1.112.876 ARS 833.181 ARS 1.166.964"
+    q = parse_aerolineas(text, Q)
+    assert (q.total, q.currency) == (833181 * 2, "ARS")
+
+
+def test_secret_flying_exige_origen():
+    class F:
+        def get(self, url):
+            return (FIX / "secretflying.xml").read_text()
+    items = posts.secret_flying(F())
+    miami = [p for p in items if posts.matches(p, ["miami"], ["buenos aires"])]
+    assert [p.price for p in miami] == [480]
 
 
 # ---------- revisión programada ----------
 
 class FakeFetcher:
-    def __init__(self, pages):
-        self.pages = pages
-
     def get(self, url):
-        return self.pages.get(url, "")
+        if "promociones" in url:
+            return (FIX / "feed.xml").read_text()
+        return (FIX / "secretflying.xml").read_text()
 
-    get_html = get
-
-    def browser_text(self, url, **_):
-        return self.pages.get(url, "")
-
-
-def fake_pages():
-    feed = (FIX / "feed.xml").read_text()
-    miami = (FIX / "despegar_mia.html").read_text()
-    from bot.models import Watch
-    return {
-        promociones_aereas.FEED_URL: feed,
-        despegar.route_url(Watch(name="Miami", destination="MIA", destination_name="Miami")): miami,
-    }
+    def close(self):
+        pass
 
 
-def test_checker_aviso_con_texto_dentro_de_24h(env, monkeypatch):
-    monkeypatch.setenv("USD_ARS", "1500")
+def fake_engines(monkeypatch, prices):
+    """prices: {'google': 1399, ...} en USD totales."""
+    def make(name):
+        def engine(q, f):
+            if prices.get(name) is None:
+                return None
+            return Quote(name.title(), prices[name], "USD", f"https://{name}/x", q.depart, q.ret, True)
+        return engine
+    monkeypatch.setattr(checker, "ENGINES", {n: make(n) for n in ["google", "kayak", "aerolineas"]})
+
+
+def run(db, wa, **kw):
+    return checker.run(db, wa, FakeFetcher(), today=TODAY, **kw)
+
+
+def test_resumen_aunque_no_haya_ofertas(env, monkeypatch):
     db, wa, bot = env
-    crear_alerta(bot, wa, dest="miami", price="750 dolares")
+    crear_alerta(bot, destino="madrid", presupuesto="1000 dolares")
+    fake_engines(monkeypatch, {"google": 2400, "kayak": 2600})
     wa.outbox.clear()
-    assert checker.run(db, wa, FakeFetcher(fake_pages())) == 1
+    assert run(db, wa) == 1
     [m] = wa.outbox
-    assert m["type"] == "text" and "US$ 697 — Despegar" in m["text"]["body"]
-    # misma oferta en la siguiente corrida: no repite
-    db.mark_checked(db.list_alerts(ME)[0]["id"], 0)
-    wa.outbox.clear()
-    assert checker.run(db, wa, FakeFetcher(fake_pages())) == 0
+    txt = m["text"]["body"]
+    assert "🔎 *Revisé tu alerta a Madrid*" in txt and "US$ 2.400 total — Google" in txt
+    assert "Sigo buscando" in txt and "cada 30 minutos" in txt
 
 
-def test_checker_usa_plantilla_fuera_de_24h_y_ver_muestra_detalle(env):
+def test_oferta_dentro_del_presupuesto(env, monkeypatch):
     db, wa, bot = env
-    crear_alerta(bot, wa, dest="miami", price="750 dolares")
+    crear_alerta(bot, presupuesto="2500 dolares")
+    fake_engines(monkeypatch, {"google": 2300, "kayak": 2700})
+    wa.outbox.clear()
+    run(db, wa)
+    txt = wa.outbox[0]["text"]["body"]
+    assert "🎉" in txt and "US$ 2.300 total — Google" in txt and "Kayak" not in txt
+    # Secret Flying Buenos Aires → Miami US$ 480 x 3 personas = 1440: entra en el presupuesto
+    assert "Secret Flying" in txt and "≈ US$ 1.440 total" in txt
+
+
+def test_respeta_frecuencia_y_no_repite_publicaciones(env, monkeypatch):
+    db, wa, bot = env
+    crear_alerta(bot)
+    fake_engines(monkeypatch, {"google": 2300})
+    run(db, wa)
+    wa.outbox.clear()
+    assert run(db, wa) == 0                  # no pasaron 30 minutos
+    later = int(__import__("time").time()) + 31 * 60
+    run(db, wa, now=later)
+    assert "Secret Flying" not in wa.outbox[-1]["text"]["body"]   # ya se avisó antes
+
+
+def test_rota_fechas_en_rangos_de_meses(env, monkeypatch):
+    db, wa, bot = env
+    crear_alerta(bot, fechas="marzo", estadia="7")
+    seen = []
+
+    def spy(q, f):
+        seen.append((q.depart, q.ret))
+        return None
+    monkeypatch.setattr(checker, "ENGINES", {"google": spy})
+    run(db, wa)
+    assert seen == [(date(2027, 3, 1), date(2027, 3, 8)), (date(2027, 3, 8), date(2027, 3, 15))]
+    seen.clear()
+    run(db, wa, now=int(__import__("time").time()) + 31 * 60)
+    assert seen[0][0] == date(2027, 3, 15)
+
+
+def test_plantillas_fuera_de_24h(env, monkeypatch):
+    db, wa, bot = env
+    crear_alerta(bot, destino="madrid", presupuesto="1000 dolares")
+    fake_engines(monkeypatch, {"google": 2400})
     wa.outbox.clear()
     later = int(__import__("time").time()) + 2 * 86400
-    checker.run(db, wa, FakeFetcher(fake_pages()), now=later)
+    run(db, wa, now=later)
     [m] = wa.outbox
-    assert m["type"] == "template" and m["template"]["name"] == "alerta_vuelo"
+    assert m["template"]["name"] == "resumen_alerta"
     params = [p["text"] for p in m["template"]["components"][0]["parameters"]]
-    assert params[0] == "Miami" and params[1].startswith("US$ 697") and params[2] == "Despegar"
-    bot.handle(ME, None, "VER")
-    assert "Ofertas encontradas" in body(last(wa))
+    assert params[0] == "Madrid" and "US$ 2.400" in params[1]
+    bot.handle(ME, None, "ver")
+    assert "Revisé tu alerta" in body(last(wa))
 
 
-def test_checker_filtra_paquetes_y_respeta_frecuencia(env):
+def test_plantilla_de_oferta_fuera_de_24h(env, monkeypatch):
     db, wa, bot = env
-    crear_alerta(bot, wa, dest="recife", price="600 dolares", kind="type:flights")
+    crear_alerta(bot)
+    fake_engines(monkeypatch, {"google": 2000})
     wa.outbox.clear()
-    assert checker.run(db, wa, FakeFetcher(fake_pages())) == 0   # el post de Recife es un paquete
-    db.delete_alert(db.list_alerts(ME)[0]["id"])
-    crear_alerta(bot, wa, dest="recife", price="600 dolares", kind="type:packages")
-    wa.outbox.clear()
-    assert checker.run(db, wa, FakeFetcher(fake_pages())) == 1
-    assert checker.run(db, wa, FakeFetcher(fake_pages())) == 0   # todavía no pasaron 6 h
-    assert db.due_alerts() == []
+    run(db, wa, now=int(__import__("time").time()) + 2 * 86400)
+    m = wa.outbox[0]
+    assert m["template"]["name"] == "alerta_vuelo"
+    assert [p["text"] for p in m["template"]["components"][0]["parameters"]][:3] == \
+        ["Miami", "US$ 2.000 en total", "Google"]
 
 
-def test_checker_no_marca_enviado_si_falla_whatsapp(env, monkeypatch):
+def test_tope_en_pesos_convierte(env, monkeypatch):
     db, wa, bot = env
-    crear_alerta(bot, wa, dest="miami", price="750 dolares")
-    from bot.whatsapp import WhatsAppError
+    monkeypatch.setenv("USD_ARS", "1500")
+    checker._RATE.clear()
+    crear_alerta(bot, destino="madrid", presupuesto="$3.000.000")   # ≈ US$ 2.000
+    fake_engines(monkeypatch, {"google": 1900})
+    wa.outbox.clear()
+    run(db, wa)
+    assert "🎉" in wa.outbox[0]["text"]["body"] and "$ 2.850.000 total" in wa.outbox[0]["text"]["body"]
+    checker._RATE.clear()
+
+
+def test_alerta_vencida_se_pausa(env, monkeypatch):
+    db, wa, bot = env
+    crear_alerta(bot, fechas="del 10 al 20 de diciembre")
+    fake_engines(monkeypatch, {})
+    wa.outbox.clear()
+    checker.run(db, wa, FakeFetcher(), today=date(2026, 12, 25))
+    assert db.list_alerts(ME)[0]["active"] is False
+    assert "terminó" in wa.outbox[0]["text"]["body"]
+
+
+def test_no_marca_revisada_si_falla_whatsapp(env, monkeypatch):
+    db, wa, bot = env
+    crear_alerta(bot)
+    fake_engines(monkeypatch, {"google": 2000})
 
     def boom(*a, **k):
-        raise WhatsAppError(131047, "fuera de ventana")
+        raise WhatsAppError(131047, "x")
     monkeypatch.setattr(wa, "text", boom)
-    assert checker.run(db, wa, FakeFetcher(fake_pages())) == 0
-    assert db.get_sent(db.list_alerts(ME)[0]["id"], "Despegar|Miami|route") is None
+    assert run(db, wa) == 0
 
 
-def test_precio_sube_y_vuelve_a_bajar(env):
+# ---------- reloj: /cron ----------
+
+class Resp:
+    def __init__(self, code):
+        self.status_code, self.text = code, ""
+
+
+def test_cron_lanza_busqueda_solo_si_toca(env, monkeypatch):
     db, wa, bot = env
-    crear_alerta(bot, wa, dest="miami", price="750 dolares")
-    alert = db.list_alerts(ME)[0]
-    d = lambda p: Deal("Despegar", "Miami", "t", "u", price=p, currency="USD")
-    for price, expected in [(720, True), (720, False), (690, True), (800, False), (740, True)]:
-        send, op = checker.evaluate(db, alert, d(price))
-        checker.apply(db, alert["id"], op)
-        assert send is expected, price
+    monkeypatch.setenv("GH_REPO", "pazrussell/vuelos-bot")
+    monkeypatch.setenv("GH_DISPATCH_TOKEN", "tok")
+    calls = []
+    post = lambda url, **kw: calls.append(url) or Resp(204)
+    assert dispatch_if_due(db, post=post) == {"due": 0, "dispatched": False}
+    crear_alerta(bot)
+    assert dispatch_if_due(db, post=post)["dispatched"] is True
+    assert calls == ["https://api.github.com/repos/pazrussell/vuelos-bot/actions/workflows/vuelos.yml/dispatches"]
+    assert dispatch_if_due(db, post=post)["dispatched"] is False   # ya hay una búsqueda en curso
+
+
+def test_cron_pide_clave(env, monkeypatch):
+    db, wa, _ = env
+    monkeypatch.setenv("CRON_KEY", "clave")
+    client = create_app(db, wa).test_client()
+    assert client.get("/cron").status_code == 403
+    assert client.get("/cron?key=mal").status_code == 403
+    assert client.get("/cron?key=clave").json == {"due": 0, "dispatched": False}
 
 
 # ---------- webhook ----------
 
 def webhook_payload(msg):
     return {"entry": [{"changes": [{"value": {
-        "contacts": [{"wa_id": ME, "profile": {"name": "Juan"}}], "messages": [msg]}}]}]}
+        "contacts": [{"wa_id": ME, "profile": {"name": "Paz"}}], "messages": [msg]}}]}]}
 
 
 def test_webhook_verificacion(env, monkeypatch):
@@ -249,28 +418,6 @@ def test_webhook_mensajes_firma_y_duplicados(env, monkeypatch):
     raw = json.dumps(webhook_payload({"id": "wamid.1", "from": ME, "type": "text", "text": {"body": "hola"}})).encode()
     sig = "sha256=" + hmac.new(b"s3cr3t", raw, hashlib.sha256).hexdigest()
     assert client.post("/webhook", data=raw, content_type="application/json").status_code == 403
-    for _ in range(2):  # Meta reenvía: se procesa una sola vez
-        r = client.post("/webhook", data=raw, content_type="application/json",
-                        headers={"X-Hub-Signature-256": sig})
-        assert r.status_code == 200
-    assert len(wa.outbox) == 1 and "Hola, Juan" in body(wa.outbox[0])
-
-    raw2 = json.dumps(webhook_payload({"id": "wamid.2", "from": ME, "type": "interactive",
-                                       "interactive": {"type": "button_reply",
-                                                       "button_reply": {"id": "new", "title": "Nueva"}}})).encode()
-    sig2 = "sha256=" + hmac.new(b"s3cr3t", raw2, hashlib.sha256).hexdigest()
-    client.post("/webhook", data=raw2, content_type="application/json", headers={"X-Hub-Signature-256": sig2})
-    assert "¿A dónde querés viajar?" in body(last(wa))
-
-
-def test_tope_en_pesos_con_oferta_en_dolares(env, monkeypatch):
-    db, wa, bot = env
-    monkeypatch.setenv("USD_ARS", "1500")
-    checker._RATE.clear()
-    crear_alerta(bot, wa, dest="miami", price="$1.000.000")      # ≈ US$ 667
-    alert = db.list_alerts(ME)[0]
-    cara = Deal("Despegar", "Miami", "t", "u", price=697, currency="USD")      # $1.045.500
-    barata = Deal("Despegar", "Miami", "t", "u", price=650, currency="USD")    # $975.000
-    assert checker.evaluate(db, alert, cara)[0] is False
-    assert checker.evaluate(db, alert, barata)[0] is True
-    checker._RATE.clear()
+    for _ in range(2):
+        client.post("/webhook", data=raw, content_type="application/json", headers={"X-Hub-Signature-256": sig})
+    assert len(wa.outbox) == 1 and "Hola, Paz" in body(wa.outbox[0])

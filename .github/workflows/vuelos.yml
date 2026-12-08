@@ -1,9 +1,9 @@
 name: Buscar vuelos baratos
 
 on:
+  workflow_dispatch:        # lo lanza el servidor (/cron) cuando alguna alerta tiene que revisarse
   schedule:
-    - cron: "23 * * * *"   # cada hora; cada alerta se revisa según la frecuencia elegida
-  workflow_dispatch:        # botón "Run workflow" para probar a mano
+    - cron: "23 * * * *"   # respaldo: GitHub no siempre respeta este horario
 
 concurrency:
   group: vuelos-bot
@@ -12,7 +12,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -22,23 +22,21 @@ jobs:
           cache: pip
 
       - name: Instalar dependencias
-        run: |
-          pip install -r requirements.txt
-          python -m playwright install --with-deps chromium
+        run: pip install -r requirements.txt
+
+      - name: Cache del navegador
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ hashFiles('requirements.txt') }}
+
+      - name: Instalar navegador
+        run: python -m playwright install --with-deps chromium
 
       - name: Buscar y avisar
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           WA_TOKEN: ${{ secrets.WA_TOKEN }}
           WA_PHONE_NUMBER_ID: ${{ secrets.WA_PHONE_NUMBER_ID }}
-          DEBUG_DIR: debug
+          DEBUG_LOG: "1"
         run: python -m bot.checker
-
-      - name: Subir capturas de depuración
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: debug
-          path: debug/
-          retention-days: 3
-          if-no-files-found: ignore

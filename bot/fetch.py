@@ -1,4 +1,4 @@
-"""Descarga de páginas: primero HTTP simple, y navegador real (Playwright) cuando hace falta."""
+"""Descarga de páginas: HTTP simple para feeds y navegador real (Playwright) para buscadores."""
 from __future__ import annotations
 
 import logging
@@ -17,15 +17,18 @@ HEADERS = {
     "Accept-Language": "es-AR,es;q=0.9",
 }
 
+_ARIA_JS = """els => els.map(e => e.getAttribute('aria-label'))
+  .filter(l => l && l.length > 40 && /\\d/.test(l))"""
+
 
 class Fetcher:
-    def __init__(self, timeout: int = 30):
+    def __init__(self, timeout: int = 45):
         self.timeout = timeout
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
         self._pw = None
         self._browser = None
-        self._cache: dict[str, str] = {}
+        self._cache: dict[str, object] = {}
 
     def get(self, url: str) -> str:
         if url not in self._cache:
@@ -34,40 +37,40 @@ class Fetcher:
             self._cache[url] = r.text
         return self._cache[url]
 
-    def get_html(self, url: str, browser_fallback: bool = True) -> str:
-        try:
-            return self.get(url)
-        except requests.RequestException as e:
-            if not browser_fallback:
-                raise
-            log.info("HTTP falló (%s); reintento con navegador: %s", e, url)
-            return self.browser_text(url, html=True)
-
-    def browser_text(self, url: str, html: bool = False, wait_ms: int = 8000) -> str:
-        """Abre la página en Chromium headless y devuelve el texto visible (o el HTML)."""
-        cache_key = f"browser:{html}:{url}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
+    def browser_page(self, url: str, wait_ms: int = 10000, aria: bool = False) -> dict:
+        """Abre la página en Chromium sin ventana. Devuelve {'text', 'aria'}."""
+        key = f"page:{aria}:{url}"
+        if key in self._cache:
+            return self._cache[key]
         if self._browser is None:
-            from playwright.sync_api import sync_playwright  # import diferido: es opcional
+            from playwright.sync_api import sync_playwright  # import diferido: no hace falta en Render
 
             self._pw = sync_playwright().start()
             self._browser = self._pw.chromium.launch(headless=True)
-        page = self._browser.new_page(user_agent=HEADERS["User-Agent"], locale="es-AR")
+        ctx = self._browser.new_context(user_agent=HEADERS["User-Agent"], locale="es-AR",
+                                        viewport={"width": 1366, "height": 900})
+        page = ctx.new_page()
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
-            page.wait_for_timeout(wait_ms)  # los buscadores cargan precios por JS
-            content = page.content() if html else page.inner_text("body")
+            resp = page.goto(url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
+            page.wait_for_timeout(wait_ms)  # los buscadores cargan los precios de a poco
+            result = {
+                "status": resp.status if resp else None,
+                "text": page.inner_text("body"),
+                "aria": page.eval_on_selector_all("[aria-label]", _ARIA_JS) if aria else [],
+            }
+            if os.getenv("DEBUG_LOG"):  # muestra en el registro qué vio el bot
+                flat = " ".join(result["text"].split())
+                log.info("PAGINA %s status=%s\n  texto: %s\n  aria: %s", url[:90], result["status"],
+                         flat[:700], " || ".join(a[:200] for a in result["aria"][:4]))
             debug_dir = os.getenv("DEBUG_DIR")
             if debug_dir:
                 Path(debug_dir).mkdir(parents=True, exist_ok=True)
                 safe = "".join(c if c.isalnum() else "_" for c in url)[-80:]
-                page.screenshot(path=f"{debug_dir}/{safe}.png", full_page=True)
-                Path(f"{debug_dir}/{safe}.txt").write_text(content, encoding="utf-8")
-            self._cache[cache_key] = content
-            return content
+                page.screenshot(path=f"{debug_dir}/{safe}.png")
+            self._cache[key] = result
+            return result
         finally:
-            page.close()
+            ctx.close()
 
     def close(self) -> None:
         if self._browser:

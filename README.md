@@ -1,22 +1,29 @@
 # ✈️ Bot de vuelos baratos por WhatsApp
 
-Un chatbot de WhatsApp, como el de un banco o una prepaga. Le escribís "hola" desde tu WhatsApp de siempre y te arma alertas con preguntas:
+Un chatbot de WhatsApp, como el de un banco o una prepaga. Le escribís "hola" desde tu WhatsApp de siempre y te arma alertas con estas preguntas:
 
-```
-🤖 ¡Hola, Juan! 👋 Soy tu bot de vuelos baratos. ¿Qué querés hacer?
-   [✈️ Nueva alerta] [📋 Mis alertas] [❓ Ayuda]
-👤 Nueva alerta
-🤖 ¿A dónde querés viajar? 🌎
-👤 bariloche
-🤖 Perfecto, San Carlos de Bariloche ✅ ¿Desde qué ciudad salís?   [lista]
-🤖 ¿Cuánto querés pagar como máximo por persona? 💸
-👤 200 mil pesos
-🤖 ¿Qué estás buscando?   [Solo vuelos] [Vuelos y paquetes] [Solo paquetes]
-🤖 ¿Cada cuánto querés que revise? ⏰   [3 h / 6 h / 12 h / 1 vez por día]
-🤖 Revisá tu alerta: … [✅ Confirmar] [❌ Cancelar]
-```
+1. ¿En qué fecha querés viajar? — un mes (*marzo*), varios meses (*de marzo a mayo*) o días (*del 10 al 20 de marzo*)
+2. ¿Desde dónde salís?
+3. ¿Hacia dónde viajás?
+4. ¿Cuántas personas? — adultos y niños
+5. ¿Vuelo directo o con escalas?
+6. ¿Vuelos, paquetes o ambos? — y si es ida y vuelta o solo ida (y cuántos días te quedás, si hace falta)
+7. ¿Cuánto estás dispuesto a pagar **en total**?
+8. ¿Cada cuánto reviso? — 30 minutos, 1, 3, 6 o 12 horas
 
-Después revisa **Promociones Aéreas, Despegar y Turismocity** con la frecuencia que elegiste, y te escribe a ese mismo chat cuando aparece algo por debajo de tu tope. Si ponés el tope en pesos y la oferta está en dólares, convierte con la cotización del dólar tarjeta.
+**En cada revisión te escribe**: 🎉 si algo entra en tu presupuesto, o 🔎 un resumen con lo más barato que encontró.
+
+## Dónde busca
+
+| Sitio | Qué trae | Cómo |
+|---|---|---|
+| Google Flights | Precio total exacto para tus fechas, pasajeros y escalas | Navegador |
+| Kayak | Más barato directo / con escalas (por persona × pasajeros) | Navegador |
+| Aerolíneas Argentinas | Rutas que vuela Aerolíneas | Navegador |
+| Promociones Aéreas | Ofertas y paquetes publicados | RSS |
+| Secret Flying | Tarifas error y promos que salen de tu ciudad | RSS |
+
+Despegar, Turismocity, Almundo/Avantrip, Flybondi, JetSMART y Skyscanner **bloquean los servidores** (probado en dic. 2026: muestran "verificá que no sos un robot"), así que no se pueden consultar automáticamente.
 
 ## Cómo está armado
 
@@ -24,10 +31,19 @@ Después revisa **Promociones Aéreas, Despegar y Turismocity** con la frecuenci
 |---|---|---|---|
 | Número del bot | El número al que le escribís | Meta (API oficial de WhatsApp, número de prueba) | Gratis |
 | Servidor de chat (`bot/web.py`) | Recibe tus mensajes y contesta | Render | Gratis |
+| Reloj | Visita `/cron` cada 5 min: mantiene despierto el servidor y lanza las búsquedas | cron-job.org | Gratis |
 | Base de datos | Guarda tus alertas | Neon (Postgres) | Gratis |
-| Buscador (`bot/checker.py`) | Revisa los sitios cada hora y te avisa | GitHub Actions | Gratis |
+| Buscador (`bot/checker.py`) | Revisa los sitios y te escribe | GitHub Actions | Gratis |
 
 Tu celular no necesita nada especial: le escribís al bot desde tu WhatsApp de siempre.
+
+## Actualización a la versión 2 (si ya tenías la versión 1 funcionando)
+
+1. **Token de GitHub para lanzar búsquedas**: github.com → tu foto → Settings → Developer settings → Personal access tokens → **Fine-grained tokens** → Generate new token. Nombre `vuelos-bot-cron`, vencimiento el máximo, *Repository access*: Only select repositories → `vuelos-bot`, *Permissions → Repository permissions → Actions*: **Read and write**. Copialo. 📝 `GH_DISPATCH_TOKEN`
+2. **Render → vuelos-bot → Environment**: agregá `GH_DISPATCH_TOKEN` (el token), `GH_REPO` = `pazrussell/vuelos-bot` y `CRON_KEY` = una frase secreta que inventes (sin espacios). Guardá.
+3. **cron-job.org**: creá una cuenta gratis → *Create cronjob* → URL `https://vuelos-bot.onrender.com/cron?key=TU_CRON_KEY` → cada **5 minutos** → Create.
+4. **Plantillas**: en GitHub → Actions → "Crear plantilla de WhatsApp (una sola vez)" → Run workflow. Crea la nueva plantilla `resumen_alerta` (la vieja la deja como está).
+5. Las alertas de la versión 1 no se pasan a la versión 2: creá las tuyas de nuevo desde el chat.
 
 ---
 
@@ -96,18 +112,16 @@ WhatsApp solo deja que un bot te escriba libremente durante 24 h después de tu 
 2. Andá a **Actions → "Crear plantilla de WhatsApp (una sola vez)" → Run workflow**.
 3. La aprobación suele tardar entre minutos y unas horas. Podés ver el estado en el **Administrador de WhatsApp → Plantillas de mensajes**. Se llama `alerta_vuelo`.
 
-El aviso que te llega con la plantilla dice algo así: *"✈️ Encontré una oferta para tu alerta a Madrid: US$ 890 en Despegar. Mirala acá: … Respondé VER para ver todas las ofertas."*
+El aviso que te llega con la plantilla dice algo así: *"✈️ Encontré una oferta para tu alerta a Madrid: US$ 1.890 en total en Google Flights. Mirala acá: … Respondé VER para ver todas las ofertas."*
 
-### 7. Activar la búsqueda automática
+### 7. Reloj y búsqueda automática
 
-Andá a **Actions → "Buscar vuelos baratos" → Run workflow** para probarlo. Desde ahí corre solo **cada hora**, y cada alerta se revisa con la frecuencia que elegiste en el chat.
+Seguí los pasos 1 a 3 de **"Actualización a la versión 2"** (arriba): token de GitHub, variables en Render y tarea en cron-job.org cada 5 minutos. Con eso:
 
-### 8. (Opcional) Respuestas instantáneas
+- el servidor nunca se duerme (las respuestas son instantáneas), y
+- cada alerta se revisa con la frecuencia que elegiste en el chat.
 
-El plan gratis de Render "duerme" el servidor después de 15 minutos sin uso. Cuando lo despertás, la primera respuesta puede tardar un minuto. Para evitarlo tenés dos opciones:
-
-- Gratis: creá una tarea en <https://cron-job.org> que visite `https://vuelos-bot-xxxx.onrender.com/` cada 10 minutos.
-- Pagando: el plan Starter de Render (US$ 7/mes) no duerme nunca.
+El horario propio de GitHub queda solo como respaldo: GitHub avisa que puede atrasarlo o saltearlo.
 
 ---
 
@@ -132,4 +146,4 @@ El plan gratis de Render "duerme" el servidor después de 15 minutos sin uso. Cu
 - **Una fuente no trae precios:** en cada corrida de Actions podés bajar el artefacto `debug`, con capturas de lo que vio el navegador. Cada fuente está en `bot/sources/`.
 - **Tests:** `pip install -r requirements.txt && pytest`
 
-Despegar y Turismocity cambian su diseño cada tanto y pueden bloquear servidores. Promociones Aéreas, que se lee por RSS, es la fuente más estable. Confirmá siempre fechas, equipaje e impuestos antes de comprar.
+Los buscadores cambian su diseño cada tanto: si uno deja de traer precios, en el registro de cada corrida de Actions se ve qué texto leyó el bot de cada página. Promociones Aéreas y Secret Flying, que se leen por RSS, son las fuentes más estables. Confirmá siempre fechas, equipaje e impuestos antes de comprar.

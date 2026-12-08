@@ -16,35 +16,28 @@ users = Table(
     Column("name", String(120)),
     Column("state", String(30)),
     Column("draft", Text),            # datos de la alerta que se está armando (JSON)
-    Column("pending", Text),          # detalle de ofertas para mandar cuando responda "ver"
+    Column("pending", Text),          # detalle para mandar cuando responda "ver"
     Column("last_inbound_at", Integer),
     Column("created_at", Integer),
 )
 
+# Versión 2 de las alertas (fechas, pasajeros, escalas, presupuesto total).
 alerts = Table(
-    "alerts", metadata,
+    "alertas", metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
     Column("wa_id", String(32), index=True, nullable=False),
-    Column("origin", String(3), nullable=False),
-    Column("origin_name", String(80), nullable=False),
-    Column("destination", String(3), nullable=False),
-    Column("destination_name", String(80), nullable=False),
-    Column("keywords", Text, nullable=False),     # JSON
-    Column("max_price", Integer, nullable=False),
-    Column("currency", String(3), nullable=False),
-    Column("trip_type", String(10), nullable=False),  # flights | both | packages
-    Column("frequency_hours", Integer, nullable=False),
+    Column("params", Text, nullable=False),            # JSON con todo lo que respondió
+    Column("frequency_minutes", Integer, nullable=False),
     Column("active", Boolean, nullable=False, default=True),
     Column("last_checked_at", Integer, nullable=False, default=0),
+    Column("cursor", Integer, nullable=False, default=0),  # qué fechas probar en la próxima revisión
     Column("created_at", Integer, nullable=False),
 )
 
 sent = Table(
-    "sent", metadata,
+    "enviados", metadata,
     Column("alert_id", Integer, primary_key=True),
     Column("key", String(500), primary_key=True),
-    Column("price", Integer),
-    Column("currency", String(3)),
     Column("sent_at", Integer),
 )
 
@@ -52,6 +45,12 @@ processed = Table(
     "processed_messages", metadata,
     Column("id", String(200), primary_key=True),
     Column("at", Integer),
+)
+
+meta = Table(
+    "meta", metadata,
+    Column("key", String(50), primary_key=True),
+    Column("value", Text),
 )
 
 MAX_ALERTS = 10
@@ -122,21 +121,19 @@ class DB:
         return True
 
     # --- alertas ---
-    def add_alert(self, wa_id: str, d: dict) -> int:
+    def add_alert(self, wa_id: str, params: dict, frequency_minutes: int) -> int:
         with self.engine.begin() as c:
             r = c.execute(insert(alerts).values(
-                wa_id=wa_id, origin=d["origin"], origin_name=d["origin_name"],
-                destination=d["destination"], destination_name=d["destination_name"],
-                keywords=json.dumps(d["keywords"], ensure_ascii=False), max_price=d["max_price"],
-                currency=d["currency"], trip_type=d["trip_type"], frequency_hours=d["frequency_hours"],
-                active=True, last_checked_at=0, created_at=int(time.time())))
+                wa_id=wa_id, params=json.dumps(params, ensure_ascii=False),
+                frequency_minutes=frequency_minutes, active=True, last_checked_at=0, cursor=0,
+                created_at=int(time.time())))
             return r.inserted_primary_key[0]
 
     def _rows(self, query) -> list[dict]:
         with self.engine.connect() as c:
             rows = [dict(r) for r in c.execute(query).mappings()]
         for r in rows:
-            r["keywords"] = json.loads(r["keywords"])
+            r.update(json.loads(r.pop("params")))
         return rows
 
     def list_alerts(self, wa_id: str) -> list[dict]:
@@ -158,26 +155,32 @@ class DB:
     def due_alerts(self, now: int | None = None) -> list[dict]:
         now = now or int(time.time())
         rows = self._rows(select(alerts).where(alerts.c.active.is_(True)))
-        # margen de 10 min para que "cada 3 horas" no se saltee por segundos de diferencia
-        return [a for a in rows if a["last_checked_at"] + a["frequency_hours"] * 3600 - 600 <= now]
+        # 3 min de margen para que "cada 30 minutos" no se saltee por segundos
+        return [a for a in rows if a["last_checked_at"] + a["frequency_minutes"] * 60 - 180 <= now]
 
-    def mark_checked(self, alert_id: int, now: int | None = None) -> None:
+    def mark_checked(self, alert_id: int, now: int, cursor: int) -> None:
         with self.engine.begin() as c:
             c.execute(update(alerts).where(alerts.c.id == alert_id)
-                      .values(last_checked_at=now or int(time.time())))
+                      .values(last_checked_at=now, cursor=cursor))
 
-    # --- anti-duplicados ---
-    def get_sent(self, alert_id: int, key: str) -> dict | None:
+    # --- publicaciones ya avisadas ---
+    def was_sent(self, alert_id: int, key: str) -> bool:
         with self.engine.connect() as c:
-            row = c.execute(select(sent).where(sent.c.alert_id == alert_id, sent.c.key == key)).mappings().first()
-        return dict(row) if row else None
+            return c.execute(select(sent.c.key).where(sent.c.alert_id == alert_id,
+                                                      sent.c.key == key)).first() is not None
 
-    def put_sent(self, alert_id: int, key: str, price: int | None, currency: str | None) -> None:
+    def mark_sent(self, alert_id: int, key: str) -> None:
         with self.engine.begin() as c:
             c.execute(delete(sent).where(sent.c.alert_id == alert_id, sent.c.key == key))
-            c.execute(insert(sent).values(alert_id=alert_id, key=key, price=price,
-                                          currency=currency, sent_at=int(time.time())))
+            c.execute(insert(sent).values(alert_id=alert_id, key=key, sent_at=int(time.time())))
 
-    def drop_sent(self, alert_id: int, key: str) -> None:
+    # --- valores sueltos (ej. última vez que se lanzó la búsqueda) ---
+    def get_meta(self, key: str) -> str | None:
+        with self.engine.connect() as c:
+            row = c.execute(select(meta.c.value).where(meta.c.key == key)).first()
+        return row[0] if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
         with self.engine.begin() as c:
-            c.execute(delete(sent).where(sent.c.alert_id == alert_id, sent.c.key == key))
+            c.execute(delete(meta).where(meta.c.key == key))
+            c.execute(insert(meta).values(key=key, value=value))

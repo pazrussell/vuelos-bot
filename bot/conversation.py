@@ -1,22 +1,42 @@
-"""La charla con el bot: menú, alta de alertas paso a paso y administración."""
+"""La charla con el bot: menú, alta de alertas paso a paso y administración.
+
+Orden de preguntas:
+    1. ¿En qué fecha querés viajar?      (un mes, un rango de meses o de días)
+    2. ¿Desde dónde salís?
+    3. ¿Hacia dónde viajás?
+    4. ¿Cuántas personas? Adultos y niños
+    5. ¿Vuelo directo o con escalas?
+    6. ¿Vuelos, paquetes o ambos?
+    6b. ¿Ida y vuelta o solo ida?        (solo si incluye vuelos)
+    6c. ¿Cuántos días te quedás?         (solo si es ida y vuelta y las fechas no lo dicen)
+    7. ¿Cuánto estás dispuesto a pagar en total?
+    8. ¿Cada cuánto reviso?
+"""
 from __future__ import annotations
 
 import re
+from datetime import date
 
+from .dates import parse_dates
 from .db import MAX_ALERTS, DB
-from .destinations import display, lookup
+from .destinations import Place, display, lookup
 from .prices import find_prices, normalize
 from .whatsapp import WhatsApp
 
 ORIGINS = [("BUE", "Buenos Aires"), ("COR", "Córdoba"), ("ROS", "Rosario"),
-           ("MDZ", "Mendoza"), ("TUC", "Tucumán")]
-TRIP_TYPES = {"flights": "Solo vuelos", "both": "Vuelos y paquetes", "packages": "Solo paquetes"}
-FREQUENCIES = [(3, "Cada 3 horas", "Lo más rápido posible"),
-               (6, "Cada 6 horas", "4 veces por día"),
-               (12, "Cada 12 horas", "A la mañana y a la noche"),
-               (24, "Una vez por día", "Un resumen diario")]
+           ("MDZ", "Mendoza"), ("TUC", "Tucumán"), ("SLA", "Salta"), ("NQN", "Neuquén"),
+           ("MDQ", "Mar del Plata"), ("BRC", "Bariloche")]
+PRODUCTS = {"flights": "Vuelos", "packages": "Paquetes", "both": "Vuelos y paquetes"}
+FREQUENCIES = [(30, "Cada 30 minutos", "Lo más seguido posible"),
+               (60, "Cada 1 hora", "24 revisiones por día"),
+               (180, "Cada 3 horas", "8 revisiones por día"),
+               (360, "Cada 6 horas", "4 revisiones por día"),
+               (720, "Cada 12 horas", "A la mañana y a la noche")]
 MENU_WORDS = {"hola", "menu", "menú", "inicio", "buenas", "hi", "start", "empezar", "volver"}
 CANCEL_WORDS = {"cancelar", "salir", "basta", "chau"}
+NUMBER_WORDS = {"un": 1, "uno": 1, "una": 1, "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5,
+                "seis": 6, "siete": 7, "ocho": 8, "nueve": 9, "diez": 10}
+CHILD_WORDS = r"ni[nñ]|nene|nena|chic|hij|menor|bebe|peque"
 
 
 def money(amount: int, currency: str) -> str:
@@ -25,24 +45,71 @@ def money(amount: int, currency: str) -> str:
 
 
 def parse_budget(text: str) -> tuple[str, int] | None:
-    """'700', 'usd 700', '700 dólares', '$900.000', '900 mil pesos' → (moneda, monto)."""
+    """'700', 'usd 700', '700 dólares', '$900.000', '900 mil pesos', '1,5 millones' → (moneda, monto)."""
     found = find_prices(text)
     norm = normalize(text)
-    if found and found[0][0] == "USD":
+    if found and found[0][0] == "USD" and "mil" not in norm:
         return found[0]
-    m = re.search(r"\d[\d.]*", norm)
+    m = re.search(r"\d[\d.]*(?:,\d+)?", norm)
     if not m:
         return None
-    amount = int(m.group().replace(".", "").rstrip(".") or 0)
-    if re.search(r"\bmil\b|\bk\b", norm):
+    raw = m.group()
+    if "," in raw:  # "1,5 millones"
+        amount = float(raw.replace(".", "").replace(",", "."))
+    else:
+        amount = int(raw.replace(".", "") or 0)
+    if re.search(r"\bmillon", norm):
+        amount *= 1_000_000
+    elif re.search(r"\bmil\b|\bk\b", norm):
         amount *= 1000
+    amount = int(amount)
     if amount <= 0:
         return None
     if any(w in norm for w in ("dolar", "usd", "u$s", "u$d", "us$", "verdes")):
         return "USD", amount
     if any(w in norm for w in ("peso", "ars")) or "$" in text:
         return "ARS", amount
-    return ("USD", amount) if amount < 10000 else ("ARS", amount)
+    return ("USD", amount) if amount < 20000 else ("ARS", amount)
+
+
+def parse_passengers(text: str) -> tuple[int, int] | None:
+    """'2 adultos y 1 niño', 'dos', 'solo yo', '2 + 2 chicos' → (adultos, niños)."""
+    t = normalize(text)
+    if re.search(r"\bsolo yo\b|\byo solo\b|\byo sola\b|\bsola\b|\bsolo\b$", t):
+        return 1, 0
+    for w, n in NUMBER_WORDS.items():
+        t = re.sub(rf"\b{w}\b", str(n), t)
+    adults = children = None
+    for num, word in re.findall(r"(\d+)\s*([a-z]*)", t):
+        if re.match(CHILD_WORDS, word):
+            children = (children or 0) + int(num)
+        elif adults is None:
+            adults = int(num)
+        else:
+            children = (children or 0) + int(num)
+    if adults is None and children is None:
+        return None
+    adults = adults if adults is not None else 1
+    children = children or 0
+    if not (1 <= adults <= 9 and 0 <= children <= 8 and adults + children <= 9):
+        return None
+    return adults, children
+
+
+def people_label(a: dict) -> str:
+    s = f"{a['adults']} adulto{'s' if a['adults'] > 1 else ''}"
+    if a["children"]:
+        s += f" y {a['children']} niño{'s' if a['children'] > 1 else ''}"
+    return s
+
+
+def trip_label(a: dict) -> str:
+    if a["product"] == "packages":
+        return f"Paquete (vuelo + hotel), {a['stay_days']} días" if a.get("stay_days") else "Paquete (vuelo + hotel)"
+    kind = "Ida y vuelta" if a["trip"] == "roundtrip" else "Solo ida"
+    if a["trip"] == "roundtrip" and a.get("stay_days"):
+        kind += f", {a['stay_days']} días"
+    return kind
 
 
 class Bot:
@@ -63,6 +130,7 @@ class Bot:
             pending = self.db.pop_pending(wa_id)
             if pending:
                 return self.wa.text(wa_id, pending)
+            return self.wa.text(wa_id, "No tengo novedades guardadas por ahora. Te escribo apenas revise tus alertas. 🔎")
         if reply_id == "new":
             return self.start_new(wa_id)
         if reply_id == "list" or word in {"alertas", "mis alertas"}:
@@ -89,32 +157,39 @@ class Bot:
     def help(self, wa_id: str) -> None:
         self.wa.text(wa_id, (
             "Así funciono:\n\n"
-            "1. Creás una alerta con destino, precio máximo y cada cuánto querés que revise.\n"
-            "2. Busco en Promociones Aéreas, Despegar y Turismocity.\n"
-            "3. Si aparece algo por debajo de tu precio, te escribo acá.\n\n"
-            "No te repito la misma oferta: solo te vuelvo a avisar si el precio baja más.\n\n"
-            "Podés escribir *menu* en cualquier momento para volver, o *cancelar* para salir."))
+            "1. Creás una alerta: fechas, origen, destino, pasajeros, escalas, presupuesto total y "
+            "cada cuánto querés que revise.\n"
+            "2. Busco en Google Flights, Kayak, Aerolíneas Argentinas, Promociones Aéreas y Secret Flying.\n"
+            "3. En cada revisión te escribo: si hay algo dentro de tu presupuesto te aviso con 🎉, "
+            "y si no, te cuento lo más barato que encontré.\n\n"
+            "Escribí *menu* en cualquier momento para volver, o *cancelar* para salir."))
         self.menu(wa_id)
 
-    # ---------- alta de alerta ----------
+    # ---------- 1. fechas ----------
     def start_new(self, wa_id: str) -> None:
         if len(self.db.list_alerts(wa_id)) >= MAX_ALERTS:
             self.wa.text(wa_id, f"Ya tenés {MAX_ALERTS} alertas, que es el máximo. Borrá alguna desde 📋 Mis alertas.")
             return self.menu(wa_id)
-        self.db.set_state(wa_id, "ask_dest", {})
-        self.wa.text(wa_id, "¿A dónde querés viajar? 🌎\n\nEscribí la ciudad, por ejemplo: *Madrid*, *Floripa*, *Bariloche* o *Miami*.")
+        self.db.set_state(wa_id, "ask_dates", {})
+        self.wa.text(wa_id, (
+            "¿En qué fecha querés viajar? 📅\n\n"
+            "Podés escribir:\n"
+            "• un mes: *marzo*\n"
+            "• varios meses: *de marzo a mayo*\n"
+            "• días: *del 10 al 20 de marzo* o *10/3 al 20/3*\n"
+            "• o *cualquier fecha*"))
 
-    def on_ask_dest(self, wa_id, draft, text, reply_id):
-        place = lookup(text)
-        if not place:
-            return self.wa.text(wa_id, (
-                "No encontré ese destino 🤔. Probá con otro nombre de la ciudad o "
-                "con el código del aeropuerto de 3 letras (por ejemplo *MAD* para Madrid)."))
-        draft = {"destination": place.code, "destination_name": display(place), "keywords": place.keywords}
+    def on_ask_dates(self, wa_id, draft, text, reply_id):
+        r = parse_dates(text, date.today())
+        if not r:
+            return self.wa.text(wa_id, "No entendí la fecha 🤔. Probá así: *marzo*, *de marzo a mayo* o *del 10 al 20 de marzo*.")
+        draft.update(date_start=r.start.isoformat(), date_end=r.end.isoformat(),
+                     exact_days=r.exact_days, date_label=r.label())
         self.db.set_state(wa_id, "ask_origin", draft)
-        self.wa.list(wa_id, f"Perfecto, *{display(place)}* ✅\n\n¿Desde qué ciudad salís?", "Elegir ciudad",
+        self.wa.list(wa_id, f"📅 *{r.label()}* ✅\n\n¿Desde dónde salís?", "Elegir ciudad",
                      [(f"orig:{c}", n, "") for c, n in ORIGINS] + [("orig:other", "Otra ciudad", "La escribo yo")])
 
+    # ---------- 2. origen ----------
     def on_ask_origin(self, wa_id, draft, text, reply_id):
         if reply_id == "orig:other":
             self.db.set_state(wa_id, "ask_origin_text", draft)
@@ -122,78 +197,161 @@ class Bot:
         code = (reply_id or "").removeprefix("orig:")
         names = dict(ORIGINS)
         if code in names:
-            return self._set_origin(wa_id, draft, code, names[code])
+            return self._set_origin(wa_id, draft, lookup(code) or Place(code, names[code]), names[code])
         place = lookup(text) if text else None
         if place:
-            return self._set_origin(wa_id, draft, place.code, display(place))
+            return self._set_origin(wa_id, draft, place, display(place))
         self.wa.text(wa_id, "Elegí una ciudad de la lista o escribí el nombre. 🙂")
 
     def on_ask_origin_text(self, wa_id, draft, text, reply_id):
         place = lookup(text)
         if not place:
-            return self.wa.text(wa_id, "No reconocí esa ciudad. Probá de nuevo o con el código de aeropuerto.")
-        self._set_origin(wa_id, draft, place.code, display(place))
+            return self.wa.text(wa_id, "No reconocí esa ciudad. Probá de nuevo o con el código de aeropuerto (ej. *COR*).")
+        self._set_origin(wa_id, draft, place, display(place))
 
-    def _set_origin(self, wa_id, draft, code, name):
-        if code == draft["destination"]:
-            return self.wa.text(wa_id, "El origen no puede ser igual al destino 😅. Elegí otra ciudad.")
-        draft.update(origin=code, origin_name=name)
-        self.db.set_state(wa_id, "ask_price", draft)
+    def _set_origin(self, wa_id, draft, place: Place, name: str):
+        draft.update(origin=place.code, origin_name=name, origin_keywords=place.keywords)
+        self.db.set_state(wa_id, "ask_dest", draft)
+        self.wa.text(wa_id, f"Salís desde *{name}* ✅\n\n¿Hacia dónde viajás? 🌎\n\nEscribí la ciudad, por ejemplo *Madrid*, *Floripa* o *Miami*.")
+
+    # ---------- 3. destino ----------
+    def on_ask_dest(self, wa_id, draft, text, reply_id):
+        place = lookup(text)
+        if not place:
+            return self.wa.text(wa_id, "No encontré ese destino 🤔. Probá con otro nombre o con el código de aeropuerto (ej. *MAD*).")
+        if place.code == draft.get("origin"):
+            return self.wa.text(wa_id, "El destino no puede ser igual al origen 😅. Escribí otra ciudad.")
+        draft.update(destination=place.code, destination_name=display(place), keywords=place.keywords)
+        self.db.set_state(wa_id, "ask_pax", draft)
+        self.wa.text(wa_id, f"Destino: *{display(place)}* ✅\n\n¿Cuántas personas van a ser? 👨‍👩‍👧\n\n"
+                            "Ejemplos: *2 adultos*, *2 adultos y 1 niño* o *solo yo*.")
+
+    # ---------- 4. pasajeros ----------
+    def on_ask_pax(self, wa_id, draft, text, reply_id):
+        pax = parse_passengers(text)
+        if not pax:
+            return self.wa.text(wa_id, "No entendí cuántos son. Escribilo así: *2 adultos y 1 niño* (máximo 9 personas).")
+        draft.update(adults=pax[0], children=pax[1])
+        self.db.set_state(wa_id, "ask_stops", draft)
+        self.wa.buttons(wa_id, f"👥 *{people_label(draft)}* ✅\n\n¿Querés vuelo directo o puede tener escalas?",
+                        [("stops:direct", "✈️ Solo directo"), ("stops:any", "🔀 Con escalas")])
+
+    # ---------- 5. escalas ----------
+    def on_ask_stops(self, wa_id, draft, text, reply_id):
+        choice = (reply_id or "").removeprefix("stops:")
+        if choice not in {"direct", "any"}:
+            w = normalize(text)
+            choice = "direct" if "direct" in w else "any" if "escala" in w or "igual" in w else ""
+        if not choice:
+            return self.wa.text(wa_id, "Elegí una opción con los botones. 👆")
+        draft["direct_only"] = choice == "direct"
+        self.db.set_state(wa_id, "ask_product", draft)
+        self.wa.buttons(wa_id, "¿Querés que busquemos vuelos o paquetes (vuelo + hotel)?",
+                        [(f"prod:{k}", v) for k, v in PRODUCTS.items()])
+
+    # ---------- 6. vuelos / paquetes ----------
+    def on_ask_product(self, wa_id, draft, text, reply_id):
+        prod = (reply_id or "").removeprefix("prod:")
+        if prod not in PRODUCTS:
+            w = normalize(text)
+            prod = "both" if ("vuelo" in w and "paquete" in w) or "ambos" in w else \
+                "packages" if "paquete" in w else "flights" if "vuelo" in w else ""
+        if not prod:
+            return self.wa.text(wa_id, "Elegí una opción con los botones. 👆")
+        draft["product"] = prod
+        if prod == "packages":
+            draft["trip"] = "roundtrip"
+            return self._after_trip(wa_id, draft)
+        self.db.set_state(wa_id, "ask_trip", draft)
+        self.wa.buttons(wa_id, "¿Es ida y vuelta o solo ida?",
+                        [("trip:roundtrip", "↔️ Ida y vuelta"), ("trip:oneway", "➡️ Solo ida")])
+
+    def on_ask_trip(self, wa_id, draft, text, reply_id):
+        trip = (reply_id or "").removeprefix("trip:")
+        if trip not in {"roundtrip", "oneway"}:
+            w = normalize(text)
+            trip = "oneway" if "solo ida" in w or w == "ida" else "roundtrip" if "vuelta" in w else ""
+        if not trip:
+            return self.wa.text(wa_id, "Elegí una opción con los botones. 👆")
+        draft["trip"] = trip
+        self._after_trip(wa_id, draft)
+
+    def _after_trip(self, wa_id, draft):
+        same_day = draft["date_start"] == draft["date_end"]
+        needs_stay = draft["trip"] == "roundtrip" and (not draft["exact_days"] or same_day)
+        if needs_stay:
+            self.db.set_state(wa_id, "ask_stay", draft)
+            return self.wa.text(wa_id, "¿Cuántos días te querés quedar, más o menos? 🗓️\n\nEscribí un número, por ejemplo *7*.")
+        draft["stay_days"] = None
+        self._ask_budget(wa_id, draft)
+
+    def on_ask_stay(self, wa_id, draft, text, reply_id):
+        t = normalize(text)
+        for w, n in NUMBER_WORDS.items():
+            t = re.sub(rf"\b{w}\b", str(n), t)
+        m = re.search(r"\d+", t)
+        days = int(m.group()) * (7 if "semana" in t else 1) if m else (7 if "semana" in t else 0)
+        if not 1 <= days <= 60:
+            return self.wa.text(wa_id, "Escribí la cantidad de días con un número, por ejemplo *7* o *2 semanas*.")
+        draft["stay_days"] = days
+        self._ask_budget(wa_id, draft)
+
+    # ---------- 7. presupuesto total ----------
+    def _ask_budget(self, wa_id, draft):
+        self.db.set_state(wa_id, "ask_budget", draft)
+        what = "el paquete completo" if draft["product"] == "packages" else \
+            "los vuelos de ida y vuelta" if draft["trip"] == "roundtrip" else "los vuelos de ida"
         self.wa.text(wa_id, (
-            "¿Cuánto querés pagar como máximo por persona? 💸\n\n"
-            "Ejemplos: *700 dólares*, *USD 1200* o *$900.000*."))
+            f"¿Cuánto estás dispuesto a pagar *en total*? 💸\n\n"
+            f"Es el total por {what}, para {people_label(draft)}.\n"
+            "Ejemplos: *1500 dólares* o *$2.000.000*."))
 
-    def on_ask_price(self, wa_id, draft, text, reply_id):
+    def on_ask_budget(self, wa_id, draft, text, reply_id):
         budget = parse_budget(text)
         if not budget:
-            return self.wa.text(wa_id, "No entendí el monto. Escribilo así: *700 dólares* o *$900.000*.")
-        draft.update(currency=budget[0], max_price=budget[1])
-        self.db.set_state(wa_id, "ask_type", draft)
-        self.wa.buttons(wa_id, f"Tope: *{money(budget[1], budget[0])}* ✅\n\n¿Qué estás buscando?",
-                        [(f"type:{k}", v) for k, v in TRIP_TYPES.items()])
-
-    def on_ask_type(self, wa_id, draft, text, reply_id):
-        kind = (reply_id or "").removeprefix("type:")
-        if kind not in TRIP_TYPES:
-            word = normalize(text)
-            kind = "packages" if "solo paquete" in word else "both" if "paquete" in word else "flights" if "vuelo" in word else ""
-        if not kind:
-            return self.wa.text(wa_id, "Elegí una de las opciones con los botones. 👆")
-        draft["trip_type"] = kind
+            return self.wa.text(wa_id, "No entendí el monto. Escribilo así: *1500 dólares* o *$2.000.000*.")
+        draft.update(currency=budget[0], max_total=budget[1])
         self.db.set_state(wa_id, "ask_freq", draft)
-        self.wa.list(wa_id, "¿Cada cuánto querés que revise? ⏰", "Elegir frecuencia",
-                     [(f"freq:{h}", t, d) for h, t, d in FREQUENCIES])
+        self.wa.list(wa_id, f"Presupuesto total: *{money(budget[1], budget[0])}* ✅\n\n¿Cada cuánto querés que revise? ⏰",
+                     "Elegir frecuencia", [(f"freq:{m}", t, d) for m, t, d in FREQUENCIES])
 
+    # ---------- 8. frecuencia ----------
     def on_ask_freq(self, wa_id, draft, text, reply_id):
         try:
-            hours = int((reply_id or "").removeprefix("freq:"))
+            minutes = int((reply_id or "").removeprefix("freq:"))
         except ValueError:
-            m = re.search(r"\d+", text or "")
-            hours = int(m.group()) if m else 0
-        if hours not in {h for h, _, _ in FREQUENCIES}:
+            minutes = 0
+        if minutes not in {m for m, _, _ in FREQUENCIES}:
             return self.wa.text(wa_id, "Elegí una opción de la lista. 👆")
-        draft["frequency_hours"] = hours
+        draft["frequency_minutes"] = minutes
         self.db.set_state(wa_id, "confirm", draft)
         self.wa.buttons(wa_id, "Revisá tu alerta:\n\n" + self.summary(draft),
                         [("confirm", "✅ Confirmar"), ("cancel", "❌ Cancelar")])
 
     def on_confirm(self, wa_id, draft, text, reply_id):
-        if reply_id != "confirm" and normalize(text) not in {"si", "sí", "ok", "dale", "confirmar"}:
+        if reply_id != "confirm" and normalize(text) not in {"si", "ok", "dale", "confirmar"}:
             return self.wa.buttons(wa_id, "¿Confirmo la alerta?", [("confirm", "✅ Confirmar"), ("cancel", "❌ Cancelar")])
-        self.db.add_alert(wa_id, draft)
+        freq = draft.pop("frequency_minutes")
+        self.db.add_alert(wa_id, draft, freq)
         self.wa.text(wa_id, (
             "¡Listo! 🎉 Tu alerta quedó activa.\n\n"
-            f"Te aviso por acá cuando aparezca algo a *{draft['destination_name']}* "
-            f"por *{money(draft['max_price'], draft['currency'])}* o menos."))
+            f"Voy a revisar {next(t for m, t, _ in FREQUENCIES if m == freq).lower()} y te escribo cada vez: "
+            "con 🎉 si encuentro algo dentro de tu presupuesto, o con un resumen de lo más barato que vi."))
         self.menu(wa_id)
 
     @staticmethod
     def summary(a: dict) -> str:
-        freq = next(t for h, t, _ in FREQUENCIES if h == a["frequency_hours"])
-        return (f"📍 {a['origin_name']} → *{a['destination_name']}*\n"
-                f"💸 Hasta {money(a['max_price'], a['currency'])}\n"
-                f"🧳 {TRIP_TYPES[a['trip_type']]}\n"
-                f"⏰ {freq}")
+        freq = a.get("frequency_minutes")
+        freq_txt = next((t for m, t, _ in FREQUENCIES if m == freq), "")
+        lines = [f"📅 {a['date_label']}",
+                 f"📍 {a['origin_name']} → *{a['destination_name']}*",
+                 f"👥 {people_label(a)}",
+                 f"✈️ {'Solo vuelo directo' if a['direct_only'] else 'Con o sin escalas'}",
+                 f"🧳 {PRODUCTS[a['product']]} · {trip_label(a)}",
+                 f"💸 Hasta {money(a['max_total'], a['currency'])} en total"]
+        if freq_txt:
+            lines.append(f"⏰ {freq_txt}")
+        return "\n".join(lines)
 
     # ---------- mis alertas ----------
     def show_alerts(self, wa_id: str) -> None:
@@ -205,9 +363,9 @@ class Bot:
         rows = []
         for a in items:
             status = "activa" if a["active"] else "⏸️ pausada"
-            rows.append((f"alert:{a['id']}", f"{a['destination_name']}",
-                         f"Hasta {money(a['max_price'], a['currency'])} · cada {a['frequency_hours']} h · {status}"))
-        self.wa.list(wa_id, f"Tenés {len(items)} alerta(s). Elegí una para pausarla o borrarla.", "Ver alertas", rows)
+            rows.append((f"alert:{a['id']}", a["destination_name"],
+                         f"{a['date_label']} · hasta {money(a['max_total'], a['currency'])} · {status}"))
+        self.wa.list(wa_id, f"Tenés {len(items)} alerta(s). Elegí una para verla, pausarla o borrarla.", "Ver alertas", rows)
 
     def on_manage(self, wa_id, draft, text, reply_id):
         if reply_id and reply_id.startswith("alert:"):

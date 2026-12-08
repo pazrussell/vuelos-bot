@@ -21,3 +21,9 @@ services:
         sync: false
       - key: WA_APP_SECRET
         sync: false
+      - key: CRON_KEY            # frase secreta para la dirección /cron
+        sync: false
+      - key: GH_DISPATCH_TOKEN   # token de GitHub con permiso para lanzar la búsqueda
+        sync: false
+      - key: GH_REPO
+        value: pazrussell/vuelos-bot
