@@ -115,7 +115,8 @@ def parse_google(labels: list[str], text: str, q: Query, limit: int = 8) -> list
 
 
 def search_google(q: Query, f: Fetcher) -> list[Quote]:
-    page = f.browser_page(google_url(q), wait_ms=9000, aria=True)
+    page = f.browser_page(google_url(q), wait_ms=30000, aria=True,
+                          ready=r"d[oó]lares estadounidenses|desde USD|No se encontraron|No hay vuelos")
     return parse_google(page["aria"], page["text"], q)
 
 
@@ -159,8 +160,15 @@ def parse_kayak(text: str, q: Query) -> list[Quote]:
     return _dedupe(out, 3)
 
 
+class Blocked(RuntimeError):
+    """El sitio pidió verificación de "no soy un robot"."""
+
+
 def search_kayak(q: Query, f: Fetcher) -> list[Quote]:
-    page = f.browser_page(kayak_url(q), wait_ms=20000)
+    page = f.browser_page(kayak_url(q), wait_ms=25000,
+                          ready=r"Directo\s*\$|escalas? (?:o más )?\s*\$|Verificación de seguridad")
+    if re.search(r"Verificación de seguridad|Confirmá que sos un usuario", page["text"], re.I):
+        raise Blocked("Kayak pidió verificación de seguridad")
     return parse_kayak(page["text"], q)
 
 
@@ -185,7 +193,8 @@ def parse_aerolineas(text: str, q: Query) -> list[Quote]:
 
 
 def search_aerolineas(q: Query, f: Fetcher) -> list[Quote]:
-    page = f.browser_page(aerolineas_url(q), wait_ms=15000)
+    page = f.browser_page(aerolineas_url(q), wait_ms=25000, ready=r"ARS\s?\d",
+                          context=r"Importante|por pasajero|por adulto|precio final|total|ARS\s?\d")
     return parse_aerolineas(page["text"], q)
 
 
