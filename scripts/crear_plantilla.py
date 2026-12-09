@@ -35,7 +35,8 @@ for t in TEMPLATES:
             "components": [{"type": "BODY", "text": t["text"], "example": {"body_text": [t["example"]]}}]}
     r = requests.post(f"https://graph.facebook.com/{VERSION}/{os.environ['WA_WABA_ID']}/message_templates",
                       headers={"Authorization": f"Bearer {os.environ['WA_TOKEN']}"}, json=body, timeout=30)
-    exists = r.status_code == 400 and ("already exists" in r.text or "ya existe" in r.text or "2388024" in r.text)
+    # 2388024: ya existe con ese nombre · 2388026: ya existe pero Meta le cambió la categoría (p. ej. a MARKETING)
+    exists = r.status_code == 400 and any(x in r.text for x in ("already exists", "ya existe", "2388024", "2388026"))
     print(t["name"], "→", "ya existía" if exists else r.status_code, r.text[:300])
     ok = ok and (r.ok or exists)
 sys.exit(0 if ok else 1)
