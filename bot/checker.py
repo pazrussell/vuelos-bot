@@ -99,8 +99,8 @@ def engines_for(a: dict) -> list[str]:
 
 # ---------- mensajes ----------
 
-MIN_OPTIONS = 3   # cada mensaje trae al menos 3 opciones (si los sitios las devolvieron)
-MAX_OPTIONS = 8
+MIN_OPTIONS = 6   # cada mensaje trae al menos 6 opciones (si los sitios las devolvieron)
+MAX_OPTIONS = 10
 
 
 def quote_line(q: Quote, target: str, luggage: str = "personal") -> str:
@@ -200,12 +200,12 @@ def check_alert(a: dict, fetcher: Fetcher, db: DB | None, today: date) -> dict:
         lines += [f"🔎 *Revisé tu alerta a {a['destination_name']}*", "", header(a), ""]
         if options:
             lines.append("Todavía nada dentro de tu presupuesto. Las opciones más baratas que vi:")
-            lines += numbered([o[2] for o in options[:max(MIN_OPTIONS, 5)]])
+            lines += numbered([o[2] for o in options[:MAX_OPTIONS]])
         elif a["product"] == "packages":
             lines.append("No encontré paquetes publicados a ese destino por ahora.")
         else:
             lines.append("Esta vez los buscadores no me devolvieron precios para esas fechas.")
-    shown = min(len(options), MAX_OPTIONS if is_deal else max(MIN_OPTIONS, 5))
+    shown = min(len(options), MAX_OPTIONS)
     if 0 < len(options) < MIN_OPTIONS:
         lines.append(f"\n(Esta vez los sitios solo me dieron {len(options)} opción{'es' if len(options) > 1 else ''}.)")
     if luggage != "personal" and any(isinstance(o[3], Quote) and not o[3].bags_included for o in options[:shown]):

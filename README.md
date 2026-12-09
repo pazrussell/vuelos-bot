@@ -11,7 +11,7 @@ Un chatbot de WhatsApp, como el de un banco o una prepaga. Le escribís "hola" d
 7. ¿Cuánto estás dispuesto a pagar **en total**?
 8. ¿Cada cuánto reviso? — 15 o 30 minutos, 1, 3, 6 o 12 horas
 
-**Al confirmar la alerta busca en el momento**, y después en cada revisión te escribe **siempre con al menos 3 opciones**: 🎉 si algo entra en tu presupuesto (si hay menos de 3, completa con las más baratas que se pasan un poco), o 🔎 las más baratas que encontró. Desde *Mis alertas* también podés tocar **🔎 Buscar ahora**.
+**Al confirmar la alerta busca en el momento**, y después en cada revisión te escribe **siempre con al menos 6 opciones**: 🎉 si algo entra en tu presupuesto (si hay menos de 6, completa con las más baratas que se pasan un poco), o 🔎 las más baratas que encontró. Desde *Mis alertas* también podés tocar **🔎 Buscar ahora**.
 
 Equipaje: en Kayak el precio ya suma el carry on o la valija. Google Flights y Aerolíneas muestran la tarifa básica, y el mensaje lo marca como *sin equipaje*.
 

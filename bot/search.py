@@ -89,7 +89,7 @@ def google_url(q: Query) -> str:
     return f"https://www.google.com/travel/flights?q={quote(text)}&curr=USD&hl=es-419&gl=ar"
 
 
-def parse_google(labels: list[str], text: str, q: Query, limit: int = 6) -> list[Quote]:
+def parse_google(labels: list[str], text: str, q: Query, limit: int = 8) -> list[Quote]:
     """Google describe cada resultado en una etiqueta de accesibilidad, por ejemplo:
     'Desde 1399 dólares estadounidenses ida y vuelta en total. Vuelo directo con American…'.
     Si no están, usa el 'Más económicos desde USD 1,399' de la página."""

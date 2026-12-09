@@ -435,16 +435,28 @@ def test_webhook_mensajes_firma_y_duplicados(env, monkeypatch):
 
 # ---------- novedades: 3 opciones, equipaje, búsqueda inmediata ----------
 
-def test_siempre_al_menos_3_opciones_en_el_resumen(env, monkeypatch):
+def test_al_menos_6_opciones_en_el_resumen(env, monkeypatch):
     db, wa, bot = env
-    crear_alerta(bot, destino="madrid", presupuesto="1000 dolares")
-    fake_engines(monkeypatch, {"google": [2400, 2550, 2800], "kayak": [2600, 3100]})
+    crear_alerta(bot, destino="roma", presupuesto="1000 dolares")
+    fake_engines(monkeypatch, {"google": [2400, 2550, 2800, 2900], "kayak": [2600, 3100, 3300]})
     wa.outbox.clear()
     run(db, wa)
     txt = wa.outbox[0]["text"]["body"]
-    for i in (1, 2, 3, 4, 5):
-        assert f"\n{i}. " in txt
-    assert "\n6. " not in txt
+    # días exactos = una búsqueda con 7 precios: los muestra todos (más de 6)
+    assert all(f"\n{i}. " in txt for i in range(1, 8)) and "\n8. " not in txt
+    assert "solo me dieron" not in txt
+
+
+def test_oferta_completa_hasta_6_con_las_que_se_pasan(env, monkeypatch):
+    db, wa, bot = env
+    crear_alerta(bot, destino="roma", fechas="del 10 al 20 de marzo", presupuesto="2500 dolares")
+    fake_engines(monkeypatch, {"google": [2300, 2600, 2700], "kayak": [2450, 2800, 2900, 3000]})
+    wa.outbox.clear()
+    run(db, wa)
+    txt = wa.outbox[0]["text"]["body"]
+    assert "1. US$ 2.300" in txt and "2. US$ 2.450" in txt
+    assert "un poco arriba de tu presupuesto:\n3. US$ 2.600" in txt and "6. US$ 2.900" in txt
+    assert "\n7. " not in txt
 
 
 def test_avisa_si_los_sitios_dieron_menos_de_3(env, monkeypatch):

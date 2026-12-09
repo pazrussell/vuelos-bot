@@ -366,7 +366,7 @@ class Bot:
         self.wa.text(wa_id, (
             "¡Listo! 🎉 Tu alerta quedó activa.\n\n" + first + "\n\n"
             f"Después reviso {next(t for m, t, _ in FREQUENCIES if m == freq).lower()} y te escribo cada vez, "
-            "siempre con al menos 3 opciones: 🎉 si algo entra en tu presupuesto, o 🔎 lo más barato que vi."))
+            "siempre con al menos 6 opciones: 🎉 si algo entra en tu presupuesto, o 🔎 lo más barato que vi."))
         self.menu(wa_id)
 
     def _search_now(self) -> bool:
